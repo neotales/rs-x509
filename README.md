@@ -68,7 +68,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let private_key_pem = key_pair.private_key_pem;
     let public_key_pem: String = key_pair.public_key_pem;
     println!("{certificate_pem}");
-    println!("{private_key_pem}");
+    println!("{}", private_key_pem.as_str());
     println!("{public_key_pem}");
     Ok(())
 }

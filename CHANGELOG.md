@@ -1,0 +1,40 @@
+# Changelog
+
+All notable changes to `neotales-x509` are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [0.0.0-alpha.2] - 2026-11-25
+
+### Security
+
+- Implemented `std::fmt::Debug` manually on `X509KeyPair` so `private_key_der` and `private_key_pem` render as `"[REDACTED]"` instead of exposing private key material.
+- Migrated `rsa` from `0.9.10` to `0.10.0` (with the `pkcs1v15` feature), removing exposure to `RUSTSEC-2023-0071` (Marvin Attack) and deleting the advisory ignore from `deny.toml`.
+- Pinned `zeroize` to `=1.9.1`.
+
+### Added
+
+- Added wide-prime RSA key import support (`rsa_uint_from_be` / `rsa_uint_to_be`) and explicit `1024..=16_384`-bit RSA modulus bounds checking in `ssh_cert` and `ssh_keypair`.
+- Added unbalanced RSA fixtures (`tests/data/rsa-unbalanced-*`) and integration tests covering RSA certificate modulus limits (`tests/rsa_certificate_limits.rs`) and unbalanced RSA conversion rejection (`tests/rsa_unbalanced_conversion.rs`).
+
+### Changed
+
+- Pinned the Rust toolchain and declared MSRV (`package.rust-version`) to `1.100` (`1.100.0`).
+- Updated package author metadata to `x0craft`, configured CI workflows to run on `dev` and feature branches, and scheduled daily dependency/advisory audits.
+
+### Fixed
+
+- Fixed the `X509KeyPair` snippet in `README.md` to call `private_key_pem.as_str()` when printing `Zeroizing<String>`.
+
+## [0.0.0-alpha.1] - 2026-11-19
+
+### Added
+
+- Initial standalone prerelease of `neotales-x509`.
+- Added X.509 object identifier constants (`ED25519_OID`, `ED25519_ALGORITHM_IDENTIFIER`, `oids`).
+- Added RFC 6187 DER certificate <-> SSH wire/authorized-key conversions (`ssh`).
+- Added OpenSSH v01 certificate parsing, serialization, signature verification, and X.509 identity conversion (`openssh_cert`, `ssh_cert`), supporting Ed25519, ECDSA (P-256, P-384, P-521), RSA, and ML-DSA.
+- Added OpenSSH private/public keypair to self-signed X.509 certificate and PKCS#8 conversion (`ssh_keypair_to_x509`), including `openssh_bcrypt` decryption.
+- Added single-block PEM encoding and decoding (`pem`).
+- Added CI, `cargo-deny` / `cargo-audit`, and OIDC trusted-publishing release workflows.
