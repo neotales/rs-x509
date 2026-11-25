@@ -68,7 +68,5 @@ jobs:
       - name: Install cargo-audit 0.22.2
         run: cargo install cargo-audit --version 0.22.2 --locked
 
-      # cargo audit reads no config file, so this ignore is repeated from
-      # deny.toml, where the reason and delete condition live.
       - name: Check the lockfile against the advisory database
-        run: cargo audit --ignore RUSTSEC-2023-0071
+        run: cargo audit

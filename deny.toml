@@ -1,9 +1,6 @@
 # Supply chain policy for one crate.
 #
-# This is the rs-repo-template policy with one advisory ignore added for this
-# crate. The plab workspace also ignores RUSTSEC-2024-0449 for unsafe-libyaml;
-# that arrives through neotales-docker-compose's serde_yaml, not through this
-# crate, so it is not copied here.
+# This is the rs-repo-template policy.
 #
 # An ignore needs a reason and a delete condition. Never add one to make a red
 # build green.
@@ -21,12 +18,6 @@ all-features = true
 version = 2
 yanked = "deny"
 unmaintained = "transitive"
-ignore = [
-  { id = "RUSTSEC-2023-0071", reason = """\
-    neotales-x509 uses rsa for key parsing and signatures, not for that decrypt \
-    path. This is not a mitigation. Delete this entry when rsa leaves the graph \
-    or the crate moves to a patched line.""" },
-]
 
 [licenses]
 allow = [
