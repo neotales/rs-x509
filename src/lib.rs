@@ -13,6 +13,7 @@
 //! SubjectPublicKeyInfo public key. An OpenSSH v01 certificate still does not
 //! contain a private key.
 
+pub mod builder;
 pub mod openssh_cert;
 pub mod pem;
 pub mod ssh;
@@ -22,6 +23,11 @@ pub mod ssh_keypair;
 pub mod openssh_bcrypt;
 mod ssh_wire;
 
+pub use builder::{
+    AsIssuer, BuilderError, BuiltCertificate, Certificate, CertificateBuilder, CertificateRequest,
+    DistinguishedName, ExtendedKeyUsage, IssuerMaterial, KeyUsage, PrivateKey, RsaPadding,
+    SerialNumber, SigningHash, SubjectAltName,
+};
 pub use openssh_cert::OpenSshCertError;
 pub use ssh::SshX509Error;
 pub use ssh_keypair::{SshKeyError, SshKeyToX509, X509KeyPair, ssh_keypair_to_x509};
