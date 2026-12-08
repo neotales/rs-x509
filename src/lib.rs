@@ -32,6 +32,54 @@ pub const ED25519_OID: &str = "1.3.101.112";
 /// DER `AlgorithmIdentifier` for Ed25519, with no parameters.
 pub const ED25519_ALGORITHM_IDENTIFIER: &[u8] = &[0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70];
 
+/// RFC 9881 ML-DSA-44 object identifier.
+pub const ML_DSA_44_OID: &str = "2.16.840.1.101.3.4.3.17";
+
+/// RFC 9881 DER `AlgorithmIdentifier` for ML-DSA-44 (parameters omitted).
+pub const ML_DSA_44_ALGORITHM_IDENTIFIER: &[u8] = &[
+    0x30, 0x0b, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x11,
+];
+
+/// RFC 9881 ML-DSA-65 object identifier.
+pub const ML_DSA_65_OID: &str = "2.16.840.1.101.3.4.3.18";
+
+/// RFC 9881 DER `AlgorithmIdentifier` for ML-DSA-65 (parameters omitted).
+pub const ML_DSA_65_ALGORITHM_IDENTIFIER: &[u8] = &[
+    0x30, 0x0b, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x12,
+];
+
+/// RFC 9881 ML-DSA-87 object identifier.
+pub const ML_DSA_87_OID: &str = "2.16.840.1.101.3.4.3.19";
+
+/// RFC 9881 DER `AlgorithmIdentifier` for ML-DSA-87 (parameters omitted).
+pub const ML_DSA_87_ALGORITHM_IDENTIFIER: &[u8] = &[
+    0x30, 0x0b, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x13,
+];
+
+/// RFC 9935 ML-KEM-512 object identifier.
+pub const ML_KEM_512_OID: &str = "2.16.840.1.101.3.4.4.1";
+
+/// RFC 9935 DER `AlgorithmIdentifier` for ML-KEM-512 (parameters omitted).
+pub const ML_KEM_512_ALGORITHM_IDENTIFIER: &[u8] = &[
+    0x30, 0x0b, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x04, 0x01,
+];
+
+/// RFC 9935 ML-KEM-768 object identifier.
+pub const ML_KEM_768_OID: &str = "2.16.840.1.101.3.4.4.2";
+
+/// RFC 9935 DER `AlgorithmIdentifier` for ML-KEM-768 (parameters omitted).
+pub const ML_KEM_768_ALGORITHM_IDENTIFIER: &[u8] = &[
+    0x30, 0x0b, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x04, 0x02,
+];
+
+/// RFC 9935 ML-KEM-1024 object identifier.
+pub const ML_KEM_1024_OID: &str = "2.16.840.1.101.3.4.4.3";
+
+/// RFC 9935 DER `AlgorithmIdentifier` for ML-KEM-1024 (parameters omitted).
+pub const ML_KEM_1024_ALGORITHM_IDENTIFIER: &[u8] = &[
+    0x30, 0x0b, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x04, 0x03,
+];
+
 /// Basic constraints extension.
 pub const BASIC_CONSTRAINTS: &str = "2.5.29.19";
 
@@ -180,4 +228,79 @@ pub mod oids {
     pub const EC: &str = "1.2.840.10045.2.1";
     /// User principal name.
     pub const USER_PRINCIPAL_NAME: &str = "1.3.6.1.4.1.311.20.2.3";
+    /// RFC 9881 ML-DSA-44 (`2.16.840.1.101.3.4.3.17`).
+    pub const ML_DSA_44: &str = super::ML_DSA_44_OID;
+    /// RFC 9881 ML-DSA-65 (`2.16.840.1.101.3.4.3.18`).
+    pub const ML_DSA_65: &str = super::ML_DSA_65_OID;
+    /// RFC 9881 ML-DSA-87 (`2.16.840.1.101.3.4.3.19`).
+    pub const ML_DSA_87: &str = super::ML_DSA_87_OID;
+    /// RFC 9935 ML-KEM-512 (`2.16.840.1.101.3.4.4.1`).
+    pub const ML_KEM_512: &str = super::ML_KEM_512_OID;
+    /// RFC 9935 ML-KEM-768 (`2.16.840.1.101.3.4.4.2`).
+    pub const ML_KEM_768: &str = super::ML_KEM_768_OID;
+    /// RFC 9935 ML-KEM-1024 (`2.16.840.1.101.3.4.4.3`).
+    pub const ML_KEM_1024: &str = super::ML_KEM_1024_OID;
+}
+
+#[cfg(test)]
+mod pqc_oid_tests {
+    use super::*;
+
+    #[test]
+    fn rfc_9881_and_9935_oids_match_algorithm_identifiers() {
+        let cases = [
+            (
+                ML_DSA_44_OID,
+                oids::ML_DSA_44,
+                ML_DSA_44_ALGORITHM_IDENTIFIER,
+                0x03_u8,
+                0x11_u8,
+            ),
+            (
+                ML_DSA_65_OID,
+                oids::ML_DSA_65,
+                ML_DSA_65_ALGORITHM_IDENTIFIER,
+                0x03,
+                0x12,
+            ),
+            (
+                ML_DSA_87_OID,
+                oids::ML_DSA_87,
+                ML_DSA_87_ALGORITHM_IDENTIFIER,
+                0x03,
+                0x13,
+            ),
+            (
+                ML_KEM_512_OID,
+                oids::ML_KEM_512,
+                ML_KEM_512_ALGORITHM_IDENTIFIER,
+                0x04,
+                0x01,
+            ),
+            (
+                ML_KEM_768_OID,
+                oids::ML_KEM_768,
+                ML_KEM_768_ALGORITHM_IDENTIFIER,
+                0x04,
+                0x02,
+            ),
+            (
+                ML_KEM_1024_OID,
+                oids::ML_KEM_1024,
+                ML_KEM_1024_ALGORITHM_IDENTIFIER,
+                0x04,
+                0x03,
+            ),
+        ];
+        for (top, nested, der, family, variant) in cases {
+            assert_eq!(top, nested);
+            assert_eq!(
+                der,
+                &[
+                    0x30, 0x0b, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, family,
+                    variant
+                ]
+            );
+        }
+    }
 }

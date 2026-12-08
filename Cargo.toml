@@ -1,7 +1,7 @@
 [package]
 name = "neotales-x509"
 description = "X.509 certificate identifiers, parsing and generation, and the SSH wire conversions for certificates and keys"
-version = "0.0.0-alpha.4"
+version = "0.0.0-alpha.5"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT"
@@ -12,16 +12,16 @@ keywords = ["x509", "certificate", "ssh", "pkcs8", "ed25519"]
 categories = ["cryptography", "network-programming"]
 
 [dependencies]
-aes = "0.9.4"
+aes = { version = "0.9.4", features = ["zeroize"] }
 base64 = "0.23"
 blowfish = { version = "0.10.0", features = ["bcrypt"] }
-ctr = "0.10.1"
+ctr = { version = "0.10.1", features = ["zeroize"] }
 ed25519-dalek = { version = "3.0.0", features = ["alloc", "pkcs8"] }
-ml-dsa = { version = "=0.1.2", default-features = false, features = ["alloc"] }
+ml-dsa = { version = "=0.1.2", default-features = false, features = ["alloc", "zeroize"] }
 p256 = { version = "0.14.0", features = ["arithmetic", "ecdsa", "pkcs8"] }
 p384 = "0.14.0"
 p521 = "0.14.0"
-rcgen = { version = "0.14.10", features = ["zeroize", "x509-parser"] }
+rcgen = { version = "0.14.12", features = ["zeroize", "x509-parser"] }
 rsa = { version = "0.10.0", features = ["pkcs1v15"] }
 sha2 = "0.11"
 subtle = "2.6.1"

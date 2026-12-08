@@ -7,7 +7,7 @@
 //! key must not itself be a certificate. The verification boundary accepts a
 //! raw 32-byte Ed25519 point or an `ssh-ed25519` blob for an Ed25519 CA. Other
 //! CAs are supplied as their normal public-key blobs. Signature checks use
-//! `neotales-crypto`.
+//! pure-Rust cryptographic primitives (`ed25519-dalek`, `p256`/`p384`/`p521`, `rsa`, `ml-dsa`).
 //!
 //! The module does not issue certificates or sign anything. The signed bytes
 //! are the raw certificate prefix through the end of the signature-key string;
@@ -58,6 +58,15 @@ pub const SSH_ECDSA_SHA2_NISTP521: &str = "ecdsa-sha2-nistp521";
 /// The OpenSSH Ed25519 certificate algorithm.
 pub const SSH_ED25519_CERT_V01: &str = "ssh-ed25519-cert-v01@openssh.com";
 
+/// OpenSSH 10.6+ / `draft-ietf-sshm-composite-sigs-01` composite ML-DSA-44 + Ed25519 public key algorithm.
+pub const SSH_MLDSA44_ED25519: &str = "ssh-mldsa44-ed25519";
+/// OpenSSH 10.6+ / `draft-ietf-sshm-composite-sigs-01` composite ML-DSA-44 + Ed25519 certificate algorithm.
+pub const SSH_MLDSA44_ED25519_CERT: &str = "ssh-mldsa44-ed25519-cert";
+/// OpenSSH 10.6+ / `draft-ietf-sshm-composite-sigs-01` composite ML-DSA-87 + ECDSA P-384 public key algorithm.
+pub const SSH_MLDSA87_P384: &str = "ssh-mldsa87-p384";
+/// OpenSSH 10.6+ / `draft-ietf-sshm-composite-sigs-01` composite ML-DSA-87 + ECDSA P-384 certificate algorithm.
+pub const SSH_MLDSA87_P384_CERT: &str = "ssh-mldsa87-p384-cert";
+
 /// Go x/crypto v0.59.0 vendor certificate name (not defined by draft-08).
 /// See <https://cs.opensource.google/go/x/crypto/+/refs/tags/v0.59.0:ssh/certs.go>.
 pub const SSH_MLDSA44_CERT_V01: &str = "ssh-mldsa-44-cert-v01@golang.org";
@@ -85,6 +94,8 @@ pub const SUPPORTED_CERTIFICATE_ALGORITHMS: &[&str] = &[
     SSH_ECDSA_SHA2_NISTP256_CERT_V01,
     SSH_ECDSA_SHA2_NISTP384_CERT_V01,
     SSH_ECDSA_SHA2_NISTP521_CERT_V01,
+    SSH_MLDSA44_ED25519_CERT,
+    SSH_MLDSA87_P384_CERT,
     SSH_MLDSA44_CERT_V01,
     SSH_MLDSA65_CERT_V01,
     SSH_MLDSA87_CERT_V01,
@@ -311,6 +322,8 @@ impl fmt::Debug for CertificateOption {
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum CertificateAlgorithm {
+    Mldsa44Ed25519,
+    Mldsa87P384,
     Mldsa44,
     Mldsa65,
     Mldsa87,
@@ -324,6 +337,8 @@ enum CertificateAlgorithm {
 impl CertificateAlgorithm {
     fn from_name(name: &[u8]) -> Option<Self> {
         match name {
+            value if value == SSH_MLDSA44_ED25519_CERT.as_bytes() => Some(Self::Mldsa44Ed25519),
+            value if value == SSH_MLDSA87_P384_CERT.as_bytes() => Some(Self::Mldsa87P384),
             value if value == SSH_MLDSA44_CERT_V01.as_bytes() => Some(Self::Mldsa44),
             value if value == SSH_MLDSA65_CERT_V01.as_bytes() => Some(Self::Mldsa65),
             value if value == SSH_MLDSA87_CERT_V01.as_bytes() => Some(Self::Mldsa87),
@@ -338,6 +353,8 @@ impl CertificateAlgorithm {
 
     const fn name(self) -> &'static str {
         match self {
+            Self::Mldsa44Ed25519 => SSH_MLDSA44_ED25519_CERT,
+            Self::Mldsa87P384 => SSH_MLDSA87_P384_CERT,
             Self::Mldsa44 => SSH_MLDSA44_CERT_V01,
             Self::Mldsa65 => SSH_MLDSA65_CERT_V01,
             Self::Mldsa87 => SSH_MLDSA87_CERT_V01,
@@ -351,6 +368,8 @@ impl CertificateAlgorithm {
 
     const fn public_key_algorithm(self) -> &'static str {
         match self {
+            Self::Mldsa44Ed25519 => SSH_MLDSA44_ED25519,
+            Self::Mldsa87P384 => SSH_MLDSA87_P384,
             Self::Mldsa44 => "ssh-mldsa-44",
             Self::Mldsa65 => "ssh-mldsa-65",
             Self::Mldsa87 => "ssh-mldsa-87",
@@ -697,6 +716,14 @@ struct ParsedCriticalOptions {
 }
 
 enum PublicKeyKind {
+    Mldsa44Ed25519 {
+        mldsa: Vec<u8>,
+        ed25519: ed25519_dalek::VerifyingKey,
+    },
+    Mldsa87P384 {
+        mldsa: Vec<u8>,
+        p384: p384::ecdsa::VerifyingKey,
+    },
     Mldsa(&'static str, Vec<u8>),
     Ed25519(ed25519_dalek::VerifyingKey),
     Rsa(rsa::PublicKey),
@@ -787,6 +814,28 @@ fn parse_subject_public_key(
     algorithm: CertificateAlgorithm,
 ) -> Result<SubjectPublicKey, CertificateError> {
     match algorithm {
+        CertificateAlgorithm::Mldsa44Ed25519 => {
+            let pk = reader.read_string()?;
+            let _ = parse_mldsa44_ed25519_pk(pk)?;
+            let mut writer = Writer::new();
+            writer.write_string(SSH_MLDSA44_ED25519)?;
+            writer.write_string(pk)?;
+            Ok(SubjectPublicKey {
+                blob: writer.into_bytes(),
+                ed25519_point: None,
+            })
+        }
+        CertificateAlgorithm::Mldsa87P384 => {
+            let pkbuf = reader.read_string()?;
+            let _ = parse_mldsa87_p384_pk(pkbuf)?;
+            let mut writer = Writer::new();
+            writer.write_string(SSH_MLDSA87_P384)?;
+            writer.write_string(pkbuf)?;
+            Ok(SubjectPublicKey {
+                blob: writer.into_bytes(),
+                ed25519_point: None,
+            })
+        }
         CertificateAlgorithm::Mldsa44
         | CertificateAlgorithm::Mldsa65
         | CertificateAlgorithm::Mldsa87 => {
@@ -950,6 +999,34 @@ fn decode_plain_public_key_blob(blob: &[u8]) -> Result<DecodedPublicKey, Certifi
     }
 
     let (canonical_blob, kind) = match algorithm {
+        value if value == SSH_MLDSA44_ED25519.as_bytes() => {
+            let pk = reader.read_string()?;
+            if !reader.is_empty() {
+                return Err(CertificateError::TrailingData);
+            }
+            let (mldsa, ed25519) = parse_mldsa44_ed25519_pk(pk)?;
+            let mut writer = Writer::new();
+            writer.write_string(SSH_MLDSA44_ED25519)?;
+            writer.write_string(pk)?;
+            (
+                writer.into_bytes(),
+                PublicKeyKind::Mldsa44Ed25519 { mldsa, ed25519 },
+            )
+        }
+        value if value == SSH_MLDSA87_P384.as_bytes() => {
+            let pkbuf = reader.read_string()?;
+            if !reader.is_empty() {
+                return Err(CertificateError::TrailingData);
+            }
+            let (mldsa, p384) = parse_mldsa87_p384_pk(pkbuf)?;
+            let mut writer = Writer::new();
+            writer.write_string(SSH_MLDSA87_P384)?;
+            writer.write_string(pkbuf)?;
+            (
+                writer.into_bytes(),
+                PublicKeyKind::Mldsa87P384 { mldsa, p384 },
+            )
+        }
         b"ssh-mldsa-44" | b"ssh-mldsa-65" | b"ssh-mldsa-87" => {
             let name = match algorithm {
                 b"ssh-mldsa-44" => "ssh-mldsa-44",
@@ -1013,6 +1090,12 @@ fn verify_public_key_signature(
     signed_bytes: &[u8],
 ) -> Result<(), CertificateError> {
     match &public_key.kind {
+        PublicKeyKind::Mldsa44Ed25519 { mldsa, ed25519 } => {
+            verify_mldsa44_ed25519(mldsa, ed25519, signature_blob, signed_bytes)
+        }
+        PublicKeyKind::Mldsa87P384 { mldsa, p384 } => {
+            verify_mldsa87_p384(mldsa, p384, signature_blob, signed_bytes)
+        }
         PublicKeyKind::Mldsa(name, raw) => verify_mldsa(name, raw, signature_blob, signed_bytes),
         PublicKeyKind::Ed25519(key) => verify_ed25519(key, signature_blob, signed_bytes),
         PublicKeyKind::Rsa(key) => verify_rsa(key, signature_blob, signed_bytes),
@@ -1087,6 +1170,143 @@ fn verify_mldsa_raw<P: ml_dsa::MlDsaParams>(
     let signature = ml_dsa::Signature::<P>::try_from(signature)
         .map_err(|_| CertificateError::InvalidSignature)?;
     key.verify(message, &signature)
+        .map_err(|_| CertificateError::InvalidSignature)
+}
+
+const COMPOSITE_PREFIX: &[u8] = b"CompositeAlgorithmSignatures2025";
+const COMPOSITE_LABEL_MLDSA44_ED25519: &[u8] = b"COMPSIG-MLDSA44-Ed25519-SHA512";
+const COMPOSITE_LABEL_MLDSA87_P384: &[u8] = b"COMPSIG-MLDSA87-ECDSA-P384-SHA512";
+const MLDSA44_PK_LEN: usize = 1312;
+const MLDSA44_SIG_LEN: usize = 2420;
+const MLDSA87_PK_LEN: usize = 2592;
+const MLDSA87_SIG_LEN: usize = 4627;
+
+fn composite_message_representative(label: &[u8], message: &[u8]) -> Vec<u8> {
+    let hash = sha2::Sha512::digest(message);
+    let mut out = Vec::with_capacity(COMPOSITE_PREFIX.len() + label.len() + 1 + hash.len());
+    out.extend_from_slice(COMPOSITE_PREFIX);
+    out.extend_from_slice(label);
+    out.push(0);
+    out.extend_from_slice(&hash);
+    out
+}
+
+fn parse_mldsa44_ed25519_pk(
+    pk: &[u8],
+) -> Result<(Vec<u8>, ed25519_dalek::VerifyingKey), CertificateError> {
+    if pk.len() != MLDSA44_PK_LEN + ED25519_PUBLIC_KEY_LENGTH {
+        return Err(CertificateError::InvalidFieldLength);
+    }
+    let mldsa = pk[..MLDSA44_PK_LEN].to_vec();
+    let encoded = ml_dsa::EncodedVerifyingKey::<ml_dsa::MlDsa44>::try_from(mldsa.as_slice())
+        .map_err(|_| CertificateError::InvalidPublicKey)?;
+    let _ = ml_dsa::VerifyingKey::<ml_dsa::MlDsa44>::decode(&encoded);
+    let ed_point: [u8; ED25519_PUBLIC_KEY_LENGTH] = pk[MLDSA44_PK_LEN..]
+        .try_into()
+        .map_err(|_| CertificateError::InvalidFieldLength)?;
+    let ed25519 = ed25519_verifying_key(&ed_point)?;
+    Ok((mldsa, ed25519))
+}
+
+fn parse_mldsa87_p384_pk(
+    pkbuf: &[u8],
+) -> Result<(Vec<u8>, p384::ecdsa::VerifyingKey), CertificateError> {
+    if pkbuf.len() < MLDSA87_PK_LEN {
+        return Err(CertificateError::InvalidFieldLength);
+    }
+    let mldsa = pkbuf[..MLDSA87_PK_LEN].to_vec();
+    let encoded = ml_dsa::EncodedVerifyingKey::<ml_dsa::MlDsa87>::try_from(mldsa.as_slice())
+        .map_err(|_| CertificateError::InvalidPublicKey)?;
+    let _ = ml_dsa::VerifyingKey::<ml_dsa::MlDsa87>::decode(&encoded);
+    let mut reader = Reader::new(&pkbuf[MLDSA87_PK_LEN..]);
+    let point = reader.read_string()?;
+    if !reader.is_empty() {
+        return Err(CertificateError::TrailingData);
+    }
+    validate_ecdsa_point(CertificateAlgorithm::EcdsaP384, point)?;
+    let p384 = p384::ecdsa::VerifyingKey::from_sec1_bytes(point)
+        .map_err(|_| CertificateError::InvalidPublicKey)?;
+    Ok((mldsa, p384))
+}
+
+fn verify_mldsa44_ed25519(
+    mldsa_key_bytes: &[u8],
+    ed25519_key: &ed25519_dalek::VerifyingKey,
+    signature_blob: &[u8],
+    signed_bytes: &[u8],
+) -> Result<(), CertificateError> {
+    let mut reader = Reader::new(signature_blob);
+    if reader.read_string()? != SSH_MLDSA44_ED25519.as_bytes() {
+        return Err(CertificateError::UnsupportedAlgorithm);
+    }
+    let composite_sig = reader.read_string()?;
+    if !reader.is_empty() {
+        return Err(CertificateError::TrailingData);
+    }
+    if composite_sig.len() != MLDSA44_SIG_LEN + ED25519_SIGNATURE_LENGTH {
+        return Err(CertificateError::InvalidFieldLength);
+    }
+
+    let m_prime = composite_message_representative(COMPOSITE_LABEL_MLDSA44_ED25519, signed_bytes);
+    let encoded = ml_dsa::EncodedVerifyingKey::<ml_dsa::MlDsa44>::try_from(mldsa_key_bytes)
+        .map_err(|_| CertificateError::InvalidPublicKey)?;
+    let mldsa_vk = ml_dsa::VerifyingKey::<ml_dsa::MlDsa44>::decode(&encoded);
+    let mldsa_sig =
+        ml_dsa::Signature::<ml_dsa::MlDsa44>::try_from(&composite_sig[..MLDSA44_SIG_LEN])
+            .map_err(|_| CertificateError::InvalidSignature)?;
+    if !mldsa_vk.verify_with_context(&m_prime, COMPOSITE_LABEL_MLDSA44_ED25519, &mldsa_sig) {
+        return Err(CertificateError::InvalidSignature);
+    }
+
+    let ed_sig = ed25519_dalek::Signature::from_bytes(
+        (&composite_sig[MLDSA44_SIG_LEN..])
+            .try_into()
+            .map_err(|_| CertificateError::InvalidFieldLength)?,
+    );
+    ed25519_key
+        .verify_strict(&m_prime, &ed_sig)
+        .map_err(|_| CertificateError::InvalidSignature)
+}
+
+fn verify_mldsa87_p384(
+    mldsa_key_bytes: &[u8],
+    p384_key: &p384::ecdsa::VerifyingKey,
+    signature_blob: &[u8],
+    signed_bytes: &[u8],
+) -> Result<(), CertificateError> {
+    let mut reader = Reader::new(signature_blob);
+    if reader.read_string()? != SSH_MLDSA87_P384.as_bytes() {
+        return Err(CertificateError::UnsupportedAlgorithm);
+    }
+    let composite_sig = reader.read_string()?;
+    if !reader.is_empty() {
+        return Err(CertificateError::TrailingData);
+    }
+    if composite_sig.len() < MLDSA87_SIG_LEN {
+        return Err(CertificateError::InvalidFieldLength);
+    }
+    let mut ec_reader = Reader::new(&composite_sig[MLDSA87_SIG_LEN..]);
+    let r = read_positive_scalar::<P384_SCALAR_LENGTH>(&mut ec_reader)?;
+    let s = read_positive_scalar::<P384_SCALAR_LENGTH>(&mut ec_reader)?;
+    if !ec_reader.is_empty() {
+        return Err(CertificateError::TrailingData);
+    }
+
+    let m_prime = composite_message_representative(COMPOSITE_LABEL_MLDSA87_P384, signed_bytes);
+    let encoded = ml_dsa::EncodedVerifyingKey::<ml_dsa::MlDsa87>::try_from(mldsa_key_bytes)
+        .map_err(|_| CertificateError::InvalidPublicKey)?;
+    let mldsa_vk = ml_dsa::VerifyingKey::<ml_dsa::MlDsa87>::decode(&encoded);
+    let mldsa_sig =
+        ml_dsa::Signature::<ml_dsa::MlDsa87>::try_from(&composite_sig[..MLDSA87_SIG_LEN])
+            .map_err(|_| CertificateError::InvalidSignature)?;
+    if !mldsa_vk.verify_with_context(&m_prime, COMPOSITE_LABEL_MLDSA87_P384, &mldsa_sig) {
+        return Err(CertificateError::InvalidSignature);
+    }
+
+    let ecdsa_sig = p384::ecdsa::Signature::from_scalars(r, s)
+        .map_err(|_| CertificateError::InvalidSignature)?;
+    let digest = sha2::Sha384::digest(&m_prime);
+    P384PrehashVerifier::verify_prehash(p384_key, digest.as_slice(), &ecdsa_sig)
         .map_err(|_| CertificateError::InvalidSignature)
 }
 
@@ -1462,4 +1682,203 @@ fn verify_policy(
         return Err(CertificateError::PrincipalMismatch);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod composite_pqc_tests {
+    use super::*;
+    use ed25519_dalek::{Signer as _, SigningKey};
+    use p384::ecdsa::signature::hazmat::PrehashSigner as _;
+
+    fn build_composite_cert(
+        cert_algo: &str,
+        subject_pk_field: &[u8],
+        ca_pk_blob: &[u8],
+        sign_fn: impl FnOnce(&[u8]) -> Vec<u8>,
+    ) -> Vec<u8> {
+        let mut writer = Writer::new();
+        writer.write_string(cert_algo).unwrap();
+        writer.write_string(b"nonce-1234567890").unwrap();
+        writer.write_string(subject_pk_field).unwrap();
+        let mut prefix = writer.into_bytes();
+        prefix.extend_from_slice(&42_u64.to_be_bytes());
+        prefix.extend_from_slice(&CERTIFICATE_TYPE_HOST.to_be_bytes());
+        let mut rest = Writer::new();
+        rest.write_string("host-id").unwrap();
+        let mut principals = Writer::new();
+        principals.write_string("example.internal").unwrap();
+        rest.write_string(principals.into_bytes()).unwrap();
+        prefix.extend_from_slice(&rest.into_bytes());
+        prefix.extend_from_slice(&100_u64.to_be_bytes());
+        prefix.extend_from_slice(&200_u64.to_be_bytes());
+        let mut tail = Writer::new();
+        tail.write_string(b"").unwrap(); // critical options
+        tail.write_string(b"").unwrap(); // extensions
+        tail.write_string(b"").unwrap(); // reserved
+        tail.write_string(ca_pk_blob).unwrap();
+        prefix.extend_from_slice(&tail.into_bytes());
+
+        let sig = sign_fn(&prefix);
+        let mut final_writer = Writer::new();
+        final_writer.write_string(sig).unwrap();
+        prefix.extend_from_slice(&final_writer.into_bytes());
+        prefix
+    }
+
+    #[test]
+    fn composite_mldsa44_ed25519_cert_verifies_and_rejects_half_tampering() {
+        let mldsa_seed = ml_dsa::Seed::from([0x11_u8; 32]);
+        let mldsa_sk = ml_dsa::ExpandedSigningKey::<ml_dsa::MlDsa44>::from_seed(&mldsa_seed);
+        let ed_sk = SigningKey::from_bytes(&[0x22_u8; 32]);
+
+        let mut pk_bytes = mldsa_sk.verifying_key().encode().to_vec();
+        pk_bytes.extend_from_slice(ed_sk.verifying_key().as_bytes());
+        let mut ca_writer = Writer::new();
+        ca_writer.write_string(SSH_MLDSA44_ED25519).unwrap();
+        ca_writer.write_string(&pk_bytes).unwrap();
+        let ca_blob = ca_writer.into_bytes();
+
+        let sign = |msg: &[u8]| {
+            let m_prime = composite_message_representative(COMPOSITE_LABEL_MLDSA44_ED25519, msg);
+            let s1 = mldsa_sk
+                .sign_deterministic(&m_prime, COMPOSITE_LABEL_MLDSA44_ED25519)
+                .unwrap();
+            let s2 = ed_sk.sign(&m_prime);
+            let mut raw = s1.encode().to_vec();
+            raw.extend_from_slice(&s2.to_bytes());
+            let mut w = Writer::new();
+            w.write_string(SSH_MLDSA44_ED25519).unwrap();
+            w.write_string(&raw).unwrap();
+            w.into_bytes()
+        };
+
+        let cert = build_composite_cert(SSH_MLDSA44_ED25519_CERT, &pk_bytes, &ca_blob, sign);
+        let verified = verify_certificate(
+            &cert,
+            CertificateType::Host,
+            "example.internal",
+            150,
+            &[],
+            &ca_blob,
+        )
+        .unwrap();
+        assert_eq!(verified.certificate().algorithm(), SSH_MLDSA44_ED25519_CERT);
+        assert_eq!(verified.certificate().subject_public_key_blob(), ca_blob);
+
+        // Tampering ML-DSA half or Ed25519 half inside the signature must fail.
+        let mut bad_mldsa = cert.clone();
+        let sig_start = bad_mldsa.len() - (MLDSA44_SIG_LEN + ED25519_SIGNATURE_LENGTH);
+        bad_mldsa[sig_start] ^= 0xff;
+        assert_eq!(
+            verify_certificate(
+                &bad_mldsa,
+                CertificateType::Host,
+                "example.internal",
+                150,
+                &[],
+                &ca_blob
+            )
+            .unwrap_err(),
+            CertificateError::InvalidSignature
+        );
+
+        let mut bad_ed = cert;
+        let last = bad_ed.len() - 1;
+        bad_ed[last] ^= 0xff;
+        assert_eq!(
+            verify_certificate(
+                &bad_ed,
+                CertificateType::Host,
+                "example.internal",
+                150,
+                &[],
+                &ca_blob
+            )
+            .unwrap_err(),
+            CertificateError::InvalidSignature
+        );
+    }
+
+    #[test]
+    fn composite_mldsa87_p384_cert_verifies_and_rejects_half_tampering() {
+        let mldsa_seed = ml_dsa::Seed::from([0x33_u8; 32]);
+        let mldsa_sk = ml_dsa::ExpandedSigningKey::<ml_dsa::MlDsa87>::from_seed(&mldsa_seed);
+        let p384_sk = p384::ecdsa::SigningKey::from_bytes(&[0x44_u8; 48].into()).unwrap();
+        let p384_point = p384_sk.verifying_key().to_sec1_point(false);
+
+        let mut pkbuf_w = Writer::new();
+        pkbuf_w.write_string(p384_point.as_bytes()).unwrap();
+        let mut pkbuf = mldsa_sk.verifying_key().encode().to_vec();
+        pkbuf.extend_from_slice(&pkbuf_w.into_bytes());
+
+        let mut ca_writer = Writer::new();
+        ca_writer.write_string(SSH_MLDSA87_P384).unwrap();
+        ca_writer.write_string(&pkbuf).unwrap();
+        let ca_blob = ca_writer.into_bytes();
+
+        let sign = |msg: &[u8]| {
+            let m_prime = composite_message_representative(COMPOSITE_LABEL_MLDSA87_P384, msg);
+            let s1 = mldsa_sk
+                .sign_deterministic(&m_prime, COMPOSITE_LABEL_MLDSA87_P384)
+                .unwrap();
+            let digest = sha2::Sha384::digest(&m_prime);
+            let s2: p384::ecdsa::Signature = p384_sk.sign_prehash(digest.as_slice()).unwrap();
+            let (r, s) = s2.split_bytes();
+            let mut csig = s1.encode().to_vec();
+            let mut ec_w = Writer::new();
+            write_positive_mpint(&mut ec_w, &r).unwrap();
+            write_positive_mpint(&mut ec_w, &s).unwrap();
+            csig.extend_from_slice(&ec_w.into_bytes());
+            let mut w = Writer::new();
+            w.write_string(SSH_MLDSA87_P384).unwrap();
+            w.write_string(&csig).unwrap();
+            w.into_bytes()
+        };
+
+        let cert = build_composite_cert(SSH_MLDSA87_P384_CERT, &pkbuf, &ca_blob, sign);
+        let verified = verify_certificate(
+            &cert,
+            CertificateType::Host,
+            "example.internal",
+            150,
+            &[],
+            &ca_blob,
+        )
+        .unwrap();
+        assert_eq!(verified.certificate().algorithm(), SSH_MLDSA87_P384_CERT);
+        assert_eq!(verified.certificate().subject_public_key_blob(), ca_blob);
+
+        let mut bad_mldsa = cert.clone();
+        let parsed = parse_certificate_internal(&cert).unwrap();
+        let csig_offset = parsed.signed_len + 4 + 4 + SSH_MLDSA87_P384.len() + 4;
+        bad_mldsa[csig_offset + 10] ^= 0xff;
+        assert_eq!(
+            verify_certificate(
+                &bad_mldsa,
+                CertificateType::Host,
+                "example.internal",
+                150,
+                &[],
+                &ca_blob
+            )
+            .unwrap_err(),
+            CertificateError::InvalidSignature
+        );
+
+        let mut bad_p384 = cert;
+        let last = bad_p384.len() - 1;
+        bad_p384[last] ^= 0xff;
+        assert_eq!(
+            verify_certificate(
+                &bad_p384,
+                CertificateType::Host,
+                "example.internal",
+                150,
+                &[],
+                &ca_blob
+            )
+            .unwrap_err(),
+            CertificateError::InvalidSignature
+        );
+    }
 }
