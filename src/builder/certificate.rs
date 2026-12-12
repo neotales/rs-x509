@@ -1,20 +1,24 @@
 use std::ops::Range;
 
-use time::OffsetDateTime;
-
 use super::{
     AccessDescription, BasicConstraints, BuilderError, DistinguishedName, ExtendedKeyUsage,
-    KeyUsage, ParsedExtension, PrivateKey, PublicKey, SerialNumber, SignatureScheme,
-    SubjectAltName, Validity, VerifiedCertificateRequest,
-    extensions::{self, ExtensionIndex, RequestedExtensions},
+    KeyUsage, ParsedExtension, PublicKey, SerialNumber, SignatureScheme, SubjectAltName, Validity,
+    extensions::{self, ExtensionIndex},
     name, wire,
 };
+#[cfg(feature = "pki")]
+use super::{PrivateKey, VerifiedCertificateRequest, extensions::RequestedExtensions};
+use crate::der::{DerError, parse_algorithm_identifier};
+#[cfg(feature = "pki")]
 use crate::der::{
-    DerError, encode_x509_time, parse_algorithm_identifier, write_constructed,
-    write_integer_unsigned, write_sequence, write_tlv,
+    encode_x509_time, write_constructed, write_integer_unsigned, write_sequence, write_tlv,
 };
+#[cfg(feature = "pem")]
 use crate::pem;
+#[cfg(feature = "pki")]
+use time::OffsetDateTime;
 
+#[cfg(feature = "pem")]
 const LABEL: &str = "CERTIFICATE";
 
 /// An immutable X.509 certificate. The original DER is authoritative.
@@ -61,6 +65,7 @@ impl Certificate {
         })
     }
 
+    #[cfg(feature = "pem")]
     /// Parses a single `CERTIFICATE` PEM block.
     ///
     /// # Errors
@@ -69,6 +74,7 @@ impl Certificate {
         Self::from_owned_der(pem::decode_der(pem, LABEL)?)
     }
 
+    #[cfg(any(feature = "pki", feature = "pem"))]
     fn from_owned_der(der: Vec<u8>) -> Result<Self, BuilderError> {
         let index = CertificateIndex::parse(&der).map_err(|_| BuilderError::InvalidCertificate)?;
         Ok(Self { der, index })
@@ -86,6 +92,7 @@ impl Certificate {
         self.der
     }
 
+    #[cfg(feature = "pem")]
     /// Encodes this certificate as `CERTIFICATE` PEM on demand.
     ///
     /// # Errors
@@ -338,6 +345,7 @@ impl CertificateChain {
         Ok(Self(certificates))
     }
 
+    #[cfg(feature = "pem")]
     /// Parses a bounded PEM bundle of certificates in wire order.
     ///
     /// # Errors
@@ -350,6 +358,7 @@ impl CertificateChain {
         Self::new(certificates)
     }
 
+    #[cfg(feature = "pem")]
     /// Encodes the ordered certificates as consecutively framed PEM blocks.
     ///
     /// # Errors
@@ -398,6 +407,7 @@ impl CertificateChain {
     }
 }
 
+#[cfg(feature = "pki")]
 /// Reusable issuer whose immediate CA properties and key match were checked once.
 ///
 /// The caller must authorize this issuer. Construction does not authenticate the
@@ -410,6 +420,7 @@ pub struct Issuer {
     ski: Vec<u8>,
 }
 
+#[cfg(feature = "pki")]
 impl Issuer {
     /// Loads a certificate-signing CA and its matching key.
     ///
@@ -449,6 +460,7 @@ impl Issuer {
         })
     }
 
+    #[cfg(feature = "pem")]
     /// Loads an issuer from a `CERTIFICATE` and an unencrypted `PRIVATE KEY` PEM block.
     ///
     /// # Errors
@@ -560,6 +572,7 @@ impl Issuer {
     }
 }
 
+#[cfg(feature = "pki")]
 #[derive(Debug)]
 enum RequiredSan {
     None,
@@ -567,6 +580,7 @@ enum RequiredSan {
     Email,
 }
 
+#[cfg(feature = "pki")]
 /// Approved X.509 v3 certificate profile. Signing is always explicit.
 #[derive(Debug)]
 pub struct CertificateBuilder {
@@ -582,6 +596,7 @@ pub struct CertificateBuilder {
     required_san: RequiredSan,
 }
 
+#[cfg(feature = "pki")]
 impl CertificateBuilder {
     /// Creates a custom leaf profile with no Key Usage, EKU, or SAN.
     #[must_use]

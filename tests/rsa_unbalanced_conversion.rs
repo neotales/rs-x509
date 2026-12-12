@@ -1,4 +1,5 @@
 //! Public conversion coverage for an intentionally unbalanced RSA test key.
+#![cfg(feature = "ssh-keypair")]
 
 use neotales_x509::ssh_keypair::{SshKeyError, SshKeyToX509, ssh_keypair_to_x509};
 
@@ -8,7 +9,7 @@ const PRIVATE_OPENSSH: &str = include_str!("data/rsa-unbalanced-openssh.pem");
 const PUBLIC_SSH: &str = include_str!("data/rsa-unbalanced.pub");
 
 #[test]
-fn x509_conversion_rejects_unbalanced_rsa_after_successful_private_key_parsing() {
+fn x509_conversion_rejects_unbalanced_rsa_in_all_supported_containers() {
     let request = SshKeyToX509 {
         common_name: "unbalanced-test-only".to_owned(),
         not_before_unix: 1_700_000_000,

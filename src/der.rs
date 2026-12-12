@@ -1,27 +1,41 @@
 //! Shared, schema-independent DER framing and primitive checks.
 
+#[cfg(feature = "inspect")]
 use time::{OffsetDateTime, UtcOffset};
 
 pub(crate) const MAX_DEPTH: usize = 64;
-pub(crate) const ED25519_OID: &[u8] = b"\x2b\x65\x70";
-pub(crate) const RSA_OID: &[u8] = b"\x2a\x86\x48\x86\xf7\x0d\x01\x01\x01";
-pub(crate) const EC_OID: &[u8] = b"\x2a\x86\x48\xce\x3d\x02\x01";
-pub(crate) const P256_CURVE_OID: &[u8] = b"\x2a\x86\x48\xce\x3d\x03\x01\x07";
-pub(crate) const P384_CURVE_OID: &[u8] = b"\x2b\x81\x04\x00\x22";
-pub(crate) const P521_CURVE_OID: &[u8] = b"\x2b\x81\x04\x00\x23";
-pub(crate) const SHA256_OID: &[u8] = b"\x60\x86\x48\x01\x65\x03\x04\x02\x01";
-pub(crate) const SHA384_OID: &[u8] = b"\x60\x86\x48\x01\x65\x03\x04\x02\x02";
-pub(crate) const SHA512_OID: &[u8] = b"\x60\x86\x48\x01\x65\x03\x04\x02\x03";
-pub(crate) const BASIC_CONSTRAINTS_OID: &[u8] = b"\x55\x1d\x13";
-pub(crate) const KEY_USAGE_OID: &[u8] = b"\x55\x1d\x0f";
-pub(crate) const EKU_OID: &[u8] = b"\x55\x1d\x25";
-pub(crate) const SAN_OID: &[u8] = b"\x55\x1d\x11";
-pub(crate) const SKI_OID: &[u8] = b"\x55\x1d\x0e";
-pub(crate) const AKI_OID: &[u8] = b"\x55\x1d\x23";
-pub(crate) const AIA_OID: &[u8] = b"\x2b\x06\x01\x05\x05\x07\x01\x01";
+#[cfg(any(feature = "inspect", feature = "ssh-x509"))]
+mod key_oids {
+    pub(crate) const ED25519_OID: &[u8] = b"\x2b\x65\x70";
+    pub(crate) const RSA_OID: &[u8] = b"\x2a\x86\x48\x86\xf7\x0d\x01\x01\x01";
+    pub(crate) const EC_OID: &[u8] = b"\x2a\x86\x48\xce\x3d\x02\x01";
+    pub(crate) const P256_CURVE_OID: &[u8] = b"\x2a\x86\x48\xce\x3d\x03\x01\x07";
+    pub(crate) const P384_CURVE_OID: &[u8] = b"\x2b\x81\x04\x00\x22";
+    pub(crate) const P521_CURVE_OID: &[u8] = b"\x2b\x81\x04\x00\x23";
+}
+#[cfg(any(feature = "inspect", feature = "ssh-x509"))]
+pub(crate) use key_oids::*;
+
+#[cfg(feature = "inspect")]
+mod inspection_oids {
+    pub(crate) const SHA256_OID: &[u8] = b"\x60\x86\x48\x01\x65\x03\x04\x02\x01";
+    pub(crate) const SHA384_OID: &[u8] = b"\x60\x86\x48\x01\x65\x03\x04\x02\x02";
+    pub(crate) const SHA512_OID: &[u8] = b"\x60\x86\x48\x01\x65\x03\x04\x02\x03";
+    pub(crate) const BASIC_CONSTRAINTS_OID: &[u8] = b"\x55\x1d\x13";
+    pub(crate) const KEY_USAGE_OID: &[u8] = b"\x55\x1d\x0f";
+    pub(crate) const EKU_OID: &[u8] = b"\x55\x1d\x25";
+    pub(crate) const SAN_OID: &[u8] = b"\x55\x1d\x11";
+    pub(crate) const SKI_OID: &[u8] = b"\x55\x1d\x0e";
+    pub(crate) const AKI_OID: &[u8] = b"\x55\x1d\x23";
+    pub(crate) const AIA_OID: &[u8] = b"\x2b\x06\x01\x05\x05\x07\x01\x01";
+    pub(crate) const CRL_DISTRIBUTION_POINTS_OID: &[u8] = b"\x55\x1d\x1f";
+    pub(crate) const EXTENSION_REQUEST_OID: &[u8] = b"\x2a\x86\x48\x86\xf7\x0d\x01\x09\x0e";
+}
+#[cfg(feature = "inspect")]
+pub(crate) use inspection_oids::*;
+
+#[cfg(feature = "pki")]
 pub(crate) const CERTIFICATE_POLICIES_OID: &[u8] = b"\x55\x1d\x20";
-pub(crate) const CRL_DISTRIBUTION_POINTS_OID: &[u8] = b"\x55\x1d\x1f";
-pub(crate) const EXTENSION_REQUEST_OID: &[u8] = b"\x2a\x86\x48\x86\xf7\x0d\x01\x09\x0e";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct DerError;
@@ -84,6 +98,7 @@ impl<'a> DerCursor<'a> {
 }
 
 // Adapter for schema parsers that already advance borrowed field slices.
+#[cfg(any(feature = "inspect", feature = "ssh-x509"))]
 pub(crate) fn next_tlv<'a>(input: &mut &'a [u8]) -> Result<DerTlv<'a>, ()> {
     let mut cursor = DerCursor::new(input);
     let tlv = cursor.read_tlv().map_err(|DerError| ())?;
@@ -91,6 +106,7 @@ pub(crate) fn next_tlv<'a>(input: &mut &'a [u8]) -> Result<DerTlv<'a>, ()> {
     Ok(tlv)
 }
 
+#[cfg(any(feature = "inspect", feature = "ssh-x509"))]
 pub(crate) fn parse_algorithm_identifier(
     algorithm: DerTlv<'_>,
 ) -> Result<(&[u8], Option<DerTlv<'_>>), ()> {
@@ -187,6 +203,7 @@ fn validate_universal(tlv: DerTlv<'_>) -> Result<(), DerError> {
     if valid { Ok(()) } else { Err(DerError) }
 }
 
+#[cfg(any(test, feature = "inspect", feature = "pem"))]
 pub(crate) fn validate_der(input: &[u8]) -> Result<(), DerError> {
     validated_tlv(input).map(|_| ())
 }
@@ -221,9 +238,11 @@ fn validate_children(tlv: DerTlv<'_>, depth: usize) -> Result<(), DerError> {
 }
 
 /// A canonical OID, compared and hashed by its DER content octets.
+#[cfg(feature = "inspect")]
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub(crate) struct Oid(Vec<u8>);
 
+#[cfg(feature = "inspect")]
 impl Oid {
     pub(crate) fn parse(text: &str) -> Result<Self, DerError> {
         let mut arcs = text.split('.');
@@ -246,6 +265,7 @@ impl Oid {
     }
 }
 
+#[cfg(feature = "inspect")]
 fn parse_arc(arc: &str) -> Result<u64, DerError> {
     if arc.is_empty()
         || (arc.len() > 1 && arc.starts_with('0'))
@@ -256,6 +276,7 @@ fn parse_arc(arc: &str) -> Result<u64, DerError> {
     arc.parse().map_err(|_| DerError)
 }
 
+#[cfg(feature = "inspect")]
 fn write_arc(out: &mut Vec<u8>, mut arc: u128) {
     // Every subidentifier is at most 65 bits.
     let mut octets = [0; 10];
@@ -270,11 +291,13 @@ fn write_arc(out: &mut Vec<u8>, mut arc: u128) {
     out.extend_from_slice(&octets[start..]);
 }
 
+#[cfg(any(test, feature = "inspect"))]
 pub(crate) fn write_length(out: &mut Vec<u8>, len: usize) {
     let (bytes, start) = length_bytes(len);
     out.extend_from_slice(&bytes[start..]);
 }
 
+#[cfg(any(test, feature = "inspect"))]
 fn length_bytes(len: usize) -> ([u8; 1 + size_of::<usize>()], usize) {
     let mut bytes = [0; 1 + size_of::<usize>()];
     let end = bytes.len() - 1;
@@ -289,10 +312,12 @@ fn length_bytes(len: usize) -> ([u8; 1 + size_of::<usize>()], usize) {
     (bytes, start)
 }
 
+#[cfg(any(test, feature = "inspect"))]
 pub(crate) fn write_tlv(out: &mut Vec<u8>, tag: u8, content: &[u8]) {
     write_parts(out, tag, &[], content);
 }
 
+#[cfg(any(test, feature = "inspect"))]
 fn write_parts(out: &mut Vec<u8>, tag: u8, prefix: &[u8], content: &[u8]) {
     out.push(tag);
     write_length(out, prefix.len() + content.len());
@@ -300,6 +325,7 @@ fn write_parts(out: &mut Vec<u8>, tag: u8, prefix: &[u8], content: &[u8]) {
     out.extend_from_slice(content);
 }
 
+#[cfg(any(feature = "pki", all(feature = "inspect", feature = "openssh-cert")))]
 pub(crate) fn write_integer_unsigned(out: &mut Vec<u8>, magnitude: &[u8]) {
     let Some(start) = magnitude.iter().position(|&byte| byte != 0) else {
         write_tlv(out, 0x02, &[0]);
@@ -313,22 +339,27 @@ pub(crate) fn write_integer_unsigned(out: &mut Vec<u8>, magnitude: &[u8]) {
     write_parts(out, 0x02, prefix, &magnitude[start..]);
 }
 
+#[cfg(any(feature = "pki", all(feature = "inspect", feature = "openssh-cert")))]
 pub(crate) fn write_bit_string(out: &mut Vec<u8>, bytes: &[u8]) {
     write_bit_string_with_unused(out, bytes, 0);
 }
 
+#[cfg(any(feature = "pki", all(feature = "inspect", feature = "openssh-cert")))]
 pub(crate) fn write_bit_string_with_unused(out: &mut Vec<u8>, bytes: &[u8], unused: u8) {
     write_parts(out, 0x03, &[unused], bytes);
 }
 
+#[cfg(feature = "inspect")]
 pub(crate) fn write_oid(out: &mut Vec<u8>, oid: &[u8]) {
     write_tlv(out, 0x06, oid);
 }
 
+#[cfg(feature = "inspect")]
 pub(crate) fn write_utf8_string(out: &mut Vec<u8>, value: &str) {
     write_tlv(out, 0x0c, value.as_bytes());
 }
 
+#[cfg(feature = "inspect")]
 pub(crate) fn write_printable_string(out: &mut Vec<u8>, value: &str) -> Result<(), DerError> {
     if !value
         .bytes()
@@ -340,6 +371,7 @@ pub(crate) fn write_printable_string(out: &mut Vec<u8>, value: &str) -> Result<(
     Ok(())
 }
 
+#[cfg(feature = "inspect")]
 pub(crate) fn write_ia5_string(out: &mut Vec<u8>, value: &str) -> Result<(), DerError> {
     if !value.is_ascii() {
         return Err(DerError);
@@ -348,22 +380,27 @@ pub(crate) fn write_ia5_string(out: &mut Vec<u8>, value: &str) -> Result<(), Der
     Ok(())
 }
 
+#[cfg(feature = "pki")]
 pub(crate) fn write_octet_string(out: &mut Vec<u8>, bytes: &[u8]) {
     write_tlv(out, 0x04, bytes);
 }
 
+#[cfg(feature = "pki")]
 pub(crate) fn write_octet_string_with(out: &mut Vec<u8>, content: impl FnOnce(&mut Vec<u8>)) {
     write_backpatched(out, 0x04, content);
 }
 
+#[cfg(any(test, feature = "inspect"))]
 pub(crate) fn write_sequence(out: &mut Vec<u8>, fields: impl FnOnce(&mut Vec<u8>)) {
-    write_constructed(out, 0x30, fields);
+    write_backpatched(out, 0x30, fields);
 }
 
+#[cfg(feature = "pki")]
 pub(crate) fn write_constructed(out: &mut Vec<u8>, tag: u8, fields: impl FnOnce(&mut Vec<u8>)) {
     write_backpatched(out, tag, fields);
 }
 
+#[cfg(any(test, feature = "inspect"))]
 fn write_backpatched(out: &mut Vec<u8>, tag: u8, fields: impl FnOnce(&mut Vec<u8>)) {
     out.extend_from_slice(&[tag, 0]);
     let start = out.len();
@@ -379,9 +416,11 @@ fn write_backpatched(out: &mut Vec<u8>, tag: u8, fields: impl FnOnce(&mut Vec<u8
     out[start - 1..start + extra].copy_from_slice(length);
 }
 
+#[cfg(feature = "inspect")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct TimeError;
 
+#[cfg(feature = "inspect")]
 pub(crate) fn checked_utc(dt: OffsetDateTime) -> Result<OffsetDateTime, TimeError> {
     let utc = dt.checked_to_offset(UtcOffset::UTC).ok_or(TimeError)?;
     if !(0..=9999).contains(&utc.year()) {
@@ -390,6 +429,7 @@ pub(crate) fn checked_utc(dt: OffsetDateTime) -> Result<OffsetDateTime, TimeErro
     utc.replace_nanosecond(0).map_err(|_| TimeError)
 }
 
+#[cfg(feature = "pki")]
 pub(crate) fn encode_x509_time(out: &mut Vec<u8>, dt: OffsetDateTime) -> Result<(), TimeError> {
     let utc = checked_utc(dt)?;
     let year = u16::try_from(utc.year()).map_err(|_| TimeError)?;
@@ -416,11 +456,14 @@ pub(crate) fn encode_x509_time(out: &mut Vec<u8>, dt: OffsetDateTime) -> Result<
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        BASIC_CONSTRAINTS_OID, DerCursor, MAX_DEPTH, Oid, encode_x509_time, validate_der,
-        write_oid, write_sequence, write_tlv,
-    };
+    #[cfg(feature = "pki")]
+    use super::encode_x509_time;
+    #[cfg(feature = "inspect")]
+    use super::{BASIC_CONSTRAINTS_OID, Oid, write_oid};
+    use super::{DerCursor, MAX_DEPTH, validate_der, write_sequence, write_tlv};
+    #[cfg(feature = "pki")]
     use time::PlainDateTime;
+    #[cfg(feature = "pki")]
     use time::macros::{datetime, offset};
 
     #[test]
@@ -515,6 +558,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "inspect")]
     fn canonical_text_oid_identity() {
         for invalid in [
             "2.5.29.019",
@@ -548,6 +592,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "pki")]
     fn encodes_x509_time_in_utc_at_whole_second_precision() {
         for (dt, tag, expected) in [
             (datetime!(1949-12-31 23:59:59 UTC), 0x18, "19491231235959Z"),

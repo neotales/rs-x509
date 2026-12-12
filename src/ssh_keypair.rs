@@ -1,33 +1,32 @@
 //! Conversion of SSH key pairs into X.509 and PKCS#8 objects.
 
-use core::convert::TryFrom;
-
 use aes::cipher::{KeyIvInit as _, StreamCipher as _};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use ed25519_dalek::pkcs8::{
-    DecodePrivateKey as EdDecodePrivateKey, EncodePrivateKey as EdEncodePrivateKey,
-    EncodePublicKey as EdEncodePublicKey,
-};
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use subtle::ConstantTimeEq;
 
 use crate::{openssh_bcrypt, pem};
-use p256::elliptic_curve::{
-    bigint::{ByteOrder, Encoding},
-    sec1::ToSec1Point as _,
-};
+use p256::elliptic_curve::sec1::ToSec1Point as _;
+use p256::pkcs8::PrivateKeyInfoRef;
 use p256::{PublicKey as P256PublicKey, SecretKey as P256SecretKey};
-use rcgen::{CertificateParams, DistinguishedName, DnType, KeyPair};
-use rsa::pkcs1::der::{Decode as _, asn1::AsUintRef as _};
-use rsa::pkcs8::{PrivateKeyInfoRef, Version};
-use rsa::traits::PublicKeyParts as _;
-use rsa::{BoxedUint, PrivateKey as RsaPrivateKey, PublicKey as RsaPublicKey};
+use rsa::traits::{PrivateKeyParts as _, PublicKeyParts as _};
+use rsa::{BoxedUint, PublicKey as RsaPublicKey};
 use time::OffsetDateTime;
 use zeroize::Zeroizing;
 
-use crate::der::{EC_OID, ED25519_OID, P256_CURVE_OID, RSA_OID, checked_utc};
-use crate::ssh_wire::positive_mpint_magnitude;
+use crate::builder::PrivateMaterial;
+use crate::der::{
+    EC_OID, ED25519_OID, P256_CURVE_OID, RSA_OID, write_integer_unsigned, write_sequence,
+};
+use crate::rsa_components::{
+    magnitude_bits, two_prime_key, uint_from_be as rsa_uint_from_be, uint_to_be as rsa_uint_to_be,
+};
+use crate::ssh_wire::Reader;
+use crate::{
+    BuilderError, Certificate, CertificateBuilder, DistinguishedName, KeyAlgorithm, PrivateKey,
+    PublicKey, Validity,
+};
 
 const OPENSSH_MAGIC: &[u8] = b"openssh-key-v1\0";
 const OPENSSH_CIPHER_NONE: &[u8] = b"none";
@@ -47,39 +46,41 @@ const P256_POINT_LENGTH: usize = 65;
 const NONE_BLOCK_SIZE: usize = 8;
 const AES_BLOCK_SIZE: usize = 16;
 const OPENSSH_DERIVED_KEY_LENGTH: usize = 48;
+const MAX_PUBLIC_BLOB: usize = 4096;
+const MAX_PUBLIC_LINE: usize = MAX_PUBLIC_BLOB.div_ceil(3) * 4 + 4096;
+const MAX_PRIVATE_PEM: usize = 2 * pem::MAXIMUM_DECODED_LENGTH.div_ceil(3) * 4;
+const MAX_BCRYPT_SALT: usize = 1024;
 
 /// The generated X.509 certificate, PKCS#8 private key, and public key.
-#[derive(Clone, Eq, PartialEq)]
+#[derive(Debug)]
 pub struct X509KeyPair {
-    /// The self-signed X.509 certificate in DER form.
-    pub certificate_der: Vec<u8>,
-    /// The self-signed X.509 certificate in PEM form.
-    pub certificate_pem: String,
-    /// The unencrypted PKCS#8 private key in DER form.
-    ///
-    /// Dropping the key pair wipes this buffer.
-    pub private_key_der: Zeroizing<Vec<u8>>,
-    /// The unencrypted PKCS#8 private key in PEM form.
-    ///
-    /// Dropping the key pair wipes this string.
-    pub private_key_pem: Zeroizing<String>,
-    /// The SubjectPublicKeyInfo public key in DER form.
-    pub public_key_der: Vec<u8>,
-    /// The SubjectPublicKeyInfo public key in PEM form.
-    pub public_key_pem: String,
+    certificate: Certificate,
+    private_key: PrivateKey,
 }
 
-impl std::fmt::Debug for X509KeyPair {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("X509KeyPair")
-            .field("certificate_der", &self.certificate_der)
-            .field("certificate_pem", &self.certificate_pem)
-            .field("private_key_der", &"[REDACTED]")
-            .field("private_key_pem", &"[REDACTED]")
-            .field("public_key_der", &self.public_key_der)
-            .field("public_key_pem", &self.public_key_pem)
-            .finish()
+impl X509KeyPair {
+    /// Borrows the self-signed certificate. Export DER or PEM using its accessors.
+    #[must_use]
+    pub const fn certificate(&self) -> &Certificate {
+        &self.certificate
+    }
+
+    /// Borrows the key. Unencrypted PKCS#8 export is explicit and zeroizing.
+    #[must_use]
+    pub const fn private_key(&self) -> &PrivateKey {
+        &self.private_key
+    }
+
+    /// Returns the shared public key, suitable for DER or PEM SPKI export.
+    #[must_use]
+    pub fn public_key(&self) -> PublicKey {
+        self.private_key.public_key()
+    }
+
+    /// Consumes the pair and returns the certificate and private signing key.
+    #[must_use]
+    pub fn into_parts(self) -> (Certificate, PrivateKey) {
+        (self.certificate, self.private_key)
     }
 }
 
@@ -90,12 +91,13 @@ pub struct SshKeyToX509 {
     pub common_name: String,
     /// The inclusive certificate validity start, in Unix seconds.
     pub not_before_unix: i64,
-    /// The exclusive certificate validity end, in Unix seconds.
+    /// The inclusive certificate validity end, in Unix seconds.
     pub not_after_unix: i64,
 }
 
 /// An error converting an SSH key pair into X.509 and PKCS#8 objects.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum SshKeyError {
     /// The private key is malformed or internally inconsistent.
     InvalidPrivateKey,
@@ -109,6 +111,12 @@ pub enum SshKeyError {
     UnsupportedAlgorithm,
     /// The certificate subject or validity request is invalid.
     InvalidCertificateRequest,
+    /// The private key or public key input exceeded a size limit.
+    LimitExceeded,
+    /// The operating system could not supply signing entropy.
+    Entropy,
+    /// The signing backend failed to produce a certificate signature.
+    SigningFailed,
 }
 
 impl std::fmt::Display for SshKeyError {
@@ -120,6 +128,9 @@ impl std::fmt::Display for SshKeyError {
             Self::EncryptedKey => "encrypted SSH private key could not be decrypted",
             Self::UnsupportedAlgorithm => "unsupported SSH key or encryption algorithm",
             Self::InvalidCertificateRequest => "invalid X.509 certificate request",
+            Self::LimitExceeded => "SSH key input exceeds a size limit",
+            Self::Entropy => "operating-system entropy unavailable for X.509 issuance",
+            Self::SigningFailed => "X.509 certificate signing failed",
         };
         formatter.write_str(message)
     }
@@ -132,13 +143,13 @@ impl std::error::Error for SshKeyError {}
 /// The private key may use the OpenSSH v1 container, PKCS#1 RSA, or PKCS#8
 /// Ed25519, RSA, or NIST P-256. OpenSSH private keys may be unencrypted or
 /// encrypted with bcrypt key derivation and AES-256-CTR. The resulting
-/// certificate is self-signed by the converted private key.
+/// certificate is self-signed by the converted private key, with a fresh
+/// random serial. AES-CTR is unauthenticated legacy encryption; a successful
+/// import does not authenticate the origin of the key file.
 ///
-/// RSA private-key parsing accepts the unbalanced two-prime inputs supported
-/// by upstream `rsa`, but certificate signing is delegated to `rcgen`/`ring`.
-/// That backend rejects strongly asymmetric RSA prime widths, so an RSA key
-/// can parse and match its public key yet fail conversion with
-/// [`SshKeyError::InvalidPrivateKey`].
+/// RSA import requires a 2048–16384-bit modulus, two balanced factors (each
+/// within the rounded-up half-modulus bit width), and consistent encoded CRT
+/// fields. This checks RSA arithmetic consistency, not factor primality.
 ///
 /// # Errors
 ///
@@ -151,54 +162,28 @@ pub fn ssh_keypair_to_x509(
     request: &SshKeyToX509,
     passphrase: Option<&[u8]>,
 ) -> Result<X509KeyPair, SshKeyError> {
-    if request.not_after_unix <= request.not_before_unix {
-        return Err(SshKeyError::InvalidCertificateRequest);
+    if private_key.len() > MAX_PRIVATE_PEM || public_key.len() > MAX_PUBLIC_LINE {
+        return Err(SshKeyError::LimitExceeded);
     }
     let not_before = OffsetDateTime::from_unix_timestamp(request.not_before_unix)
         .map_err(|_| SshKeyError::InvalidCertificateRequest)?;
     let not_after = OffsetDateTime::from_unix_timestamp(request.not_after_unix)
         .map_err(|_| SshKeyError::InvalidCertificateRequest)?;
-    let not_before = checked_utc(not_before).map_err(|_| SshKeyError::InvalidCertificateRequest)?;
-    let not_after = checked_utc(not_after).map_err(|_| SshKeyError::InvalidCertificateRequest)?;
-
-    let private = parse_private_key(private_key, passphrase)?;
+    let validity =
+        Validity::new(not_before, not_after).map_err(|_| SshKeyError::InvalidCertificateRequest)?;
     let public = parse_authorized_public_key(public_key)?;
-    let derived_public = private.public_key()?;
-    if derived_public != public {
-        return Err(SshKeyError::KeyMismatch);
-    }
-
-    let (private_key_der, public_key_der) = private.encoded_key_pair()?;
-    let private_key_der = Zeroizing::new(private_key_der);
-    let private_key_pem = pem::encode_zeroizing("PRIVATE KEY", &private_key_der)
-        .map_err(|_| SshKeyError::InvalidPrivateKey)?;
-    let public_key_pem =
-        pem::encode("PUBLIC KEY", &public_key_der).map_err(|_| SshKeyError::InvalidPublicKey)?;
-
-    let signing_key = Zeroizing::new(
-        KeyPair::try_from(private_key_der.as_slice())
-            .map_err(|_| SshKeyError::InvalidPrivateKey)?,
-    );
-    let mut certificate_params = CertificateParams::default();
-    let mut distinguished_name = DistinguishedName::new();
-    distinguished_name.push(DnType::CommonName, request.common_name.clone());
-    certificate_params.distinguished_name = distinguished_name;
-    certificate_params.not_before = not_before;
-    certificate_params.not_after = not_after;
-    let certificate = certificate_params
-        .self_signed(&*signing_key)
-        .map_err(|_| SshKeyError::InvalidCertificateRequest)?;
-    let certificate_der = certificate.der().as_ref().to_vec();
-    let certificate_pem = pem::encode("CERTIFICATE", &certificate_der)
-        .map_err(|_| SshKeyError::InvalidCertificateRequest)?;
-
+    let private_key = parse_private_key(private_key, &public, passphrase)?;
+    let subject = DistinguishedName::new().common_name(&request.common_name);
+    let certificate = CertificateBuilder::new(subject, validity)
+        .self_sign(&private_key)
+        .map_err(|error| match error {
+            BuilderError::Entropy => SshKeyError::Entropy,
+            BuilderError::SigningFailed => SshKeyError::SigningFailed,
+            _ => SshKeyError::InvalidCertificateRequest,
+        })?;
     Ok(X509KeyPair {
-        certificate_der,
-        certificate_pem,
-        private_key_der,
-        private_key_pem,
-        public_key_der,
-        public_key_pem,
+        certificate,
+        private_key,
     })
 }
 
@@ -217,159 +202,66 @@ impl PublicKeyMaterial {
             Self::P256(_) => SSH_ECDSA_P256,
         }
     }
-}
 
-enum ParsedPrivateKey {
-    Ed25519(SigningKey),
-    Rsa(RsaPrivateKey),
-    P256(P256SecretKey),
-}
-
-impl ParsedPrivateKey {
-    fn public_key(&self) -> Result<PublicKeyMaterial, SshKeyError> {
-        match self {
-            Self::Ed25519(key) => Ok(PublicKeyMaterial::Ed25519(key.verifying_key().to_bytes())),
-            Self::Rsa(key) => {
-                let public = key.to_public_key();
-                Ok(rsa_public_key_material(&public))
+    fn ensure_matches(&self, private: &PrivateKey) -> Result<(), SshKeyError> {
+        let public = private.public_key();
+        let mut rsa = Vec::new();
+        let payload: &[u8] = match (self, public.algorithm()) {
+            (Self::Ed25519(point), KeyAlgorithm::Ed25519) => point,
+            (Self::P256(point), KeyAlgorithm::EcdsaP256) => point,
+            (Self::Rsa { modulus, exponent }, KeyAlgorithm::Rsa { .. }) => {
+                write_sequence(&mut rsa, |out| {
+                    write_integer_unsigned(out, modulus);
+                    write_integer_unsigned(out, exponent);
+                });
+                &rsa
             }
-            Self::P256(key) => {
-                let public = key.public_key();
-                p256_public_key_material(&public)
-            }
+            _ => return Err(SshKeyError::KeyMismatch),
+        };
+        if !public
+            .matches_payload(payload)
+            .map_err(|_| SshKeyError::InvalidPrivateKey)?
+        {
+            return Err(SshKeyError::KeyMismatch);
         }
-    }
-
-    fn encoded_key_pair(&self) -> Result<(Vec<u8>, Vec<u8>), SshKeyError> {
-        match self {
-            Self::Ed25519(key) => {
-                let private = key
-                    .to_pkcs8_der()
-                    .map_err(|_| SshKeyError::InvalidPrivateKey)?;
-                let public = key
-                    .verifying_key()
-                    .to_public_key_der()
-                    .map_err(|_| SshKeyError::InvalidPrivateKey)?;
-                Ok((private.as_bytes().to_vec(), public.as_bytes().to_vec()))
-            }
-            Self::Rsa(key) => {
-                let private = key
-                    .to_pkcs8_der()
-                    .map_err(|_| SshKeyError::InvalidPrivateKey)?;
-                let public = key
-                    .to_public_key()
-                    .to_public_key_der()
-                    .map_err(|_| SshKeyError::InvalidPrivateKey)?;
-                Ok((private.as_bytes().to_vec(), public.as_bytes().to_vec()))
-            }
-            Self::P256(key) => {
-                let private = key
-                    .to_pkcs8_der()
-                    .map_err(|_| SshKeyError::InvalidPrivateKey)?;
-                let public = key
-                    .public_key()
-                    .to_public_key_der()
-                    .map_err(|_| SshKeyError::InvalidPrivateKey)?;
-                Ok((private.as_bytes().to_vec(), public.as_bytes().to_vec()))
-            }
-        }
+        Ok(())
     }
 }
 
 fn parse_private_key(
     private_key: &str,
+    public: &PublicKeyMaterial,
     passphrase: Option<&[u8]>,
-) -> Result<ParsedPrivateKey, SshKeyError> {
+) -> Result<PrivateKey, SshKeyError> {
     if let Ok(openssh) = decode_openssh_pem(private_key) {
-        return parse_openssh_private(openssh.as_slice(), passphrase);
+        return parse_openssh_private(openssh.as_slice(), public, passphrase);
     }
 
-    if let Ok(pkcs1) = pem::decode_der(private_key, "RSA PRIVATE KEY") {
-        return parse_pkcs1_private(&Zeroizing::new(pkcs1));
-    }
-    if let Ok(pkcs8) = pem::decode_der(private_key, "PRIVATE KEY") {
-        return parse_pkcs8_private(&Zeroizing::new(pkcs8));
-    }
-
-    Err(SshKeyError::InvalidPrivateKey)
-}
-
-fn parse_pkcs1_private(der: &Zeroizing<Vec<u8>>) -> Result<ParsedPrivateKey, SshKeyError> {
-    let key = rsa_private_key_from_pkcs1(der.as_slice())?;
-    Ok(ParsedPrivateKey::Rsa(key))
-}
-
-fn parse_pkcs8_private(der: &Zeroizing<Vec<u8>>) -> Result<ParsedPrivateKey, SshKeyError> {
-    let info =
-        PrivateKeyInfoRef::try_from(der.as_slice()).map_err(|_| SshKeyError::InvalidPrivateKey)?;
-    let oid = info.algorithm.oid.as_bytes();
-
-    if oid == ED25519_OID {
-        if info.version() != Version::V1 {
-            return Err(SshKeyError::InvalidPrivateKey);
-        }
-        let key = SigningKey::from_pkcs8_der(der.as_slice())
-            .map_err(|_| SshKeyError::InvalidPrivateKey)?;
-        return Ok(ParsedPrivateKey::Ed25519(key));
-    }
-
-    if oid == RSA_OID {
-        let parameters = info
-            .algorithm
-            .parameters_any()
-            .map_err(|_| SshKeyError::InvalidPrivateKey)?;
-        if parameters != rsa::pkcs8::der::asn1::Null.into() {
-            return Err(SshKeyError::InvalidPrivateKey);
-        }
-        let key = rsa_private_key_from_pkcs1(info.private_key.as_bytes())?;
-        return Ok(ParsedPrivateKey::Rsa(key));
-    }
-
-    if oid == EC_OID {
-        let curve = info
-            .algorithm
-            .parameters_oid()
-            .map_err(|_| SshKeyError::InvalidPrivateKey)?;
-        if curve.as_bytes() != P256_CURVE_OID {
-            return Err(SshKeyError::UnsupportedAlgorithm);
-        }
-        let key = P256SecretKey::from_pkcs8_der(der.as_slice())
-            .map_err(|_| SshKeyError::InvalidPrivateKey)?;
-        return Ok(ParsedPrivateKey::P256(key));
-    }
-
-    Err(SshKeyError::UnsupportedAlgorithm)
-}
-
-fn rsa_private_key_from_pkcs1(der: &[u8]) -> Result<RsaPrivateKey, SshKeyError> {
-    let components =
-        rsa::pkcs1::RsaPrivateKeyRef::from_der(der).map_err(|_| SshKeyError::InvalidPrivateKey)?;
-    if components.version() != rsa::pkcs1::Version::TwoPrime {
+    let key = if let Ok(pkcs1) = pem::decode_zeroizing(private_key, "RSA PRIVATE KEY") {
+        PrivateKey::from_rsa_pkcs1_der(&pkcs1).map_err(|_| SshKeyError::InvalidPrivateKey)?
+    } else if let Ok(pkcs8) = pem::decode_zeroizing(private_key, "PRIVATE KEY") {
+        parse_pkcs8_private(&pkcs8)?
+    } else {
         return Err(SshKeyError::InvalidPrivateKey);
-    }
-    let key = RsaPrivateKey::from_components_with_wide_primes(
-        uint_from_be(components.modulus.as_uint_ref().as_bytes())?,
-        uint_from_be(components.public_exponent.as_uint_ref().as_bytes())?,
-        uint_from_be(components.private_exponent.as_uint_ref().as_bytes())?,
-        vec![
-            uint_from_be(components.prime1.as_uint_ref().as_bytes())?,
-            uint_from_be(components.prime2.as_uint_ref().as_bytes())?,
-        ],
-    )
-    .map_err(|_| SshKeyError::InvalidPrivateKey)?;
+    };
+    public.ensure_matches(&key)?;
     Ok(key)
 }
 
-#[derive(Clone, Copy)]
-enum OpenSshCipher {
-    None,
-    Aes256Ctr,
-}
-
-#[derive(Clone, Copy)]
-enum OpenSshKdf {
-    None,
-    Bcrypt,
+fn parse_pkcs8_private(der: &[u8]) -> Result<PrivateKey, SshKeyError> {
+    let info = PrivateKeyInfoRef::try_from(der).map_err(|_| SshKeyError::InvalidPrivateKey)?;
+    match info.algorithm.oid.as_bytes() {
+        ED25519_OID | RSA_OID => {}
+        EC_OID
+            if info
+                .algorithm
+                .parameters_oid()
+                .map_err(|_| SshKeyError::InvalidPrivateKey)?
+                .as_bytes()
+                == P256_CURVE_OID => {}
+        _ => return Err(SshKeyError::UnsupportedAlgorithm),
+    }
+    PrivateKey::from_pkcs8_der(der).map_err(|_| SshKeyError::InvalidPrivateKey)
 }
 
 enum OpenSshProtection<'a> {
@@ -379,43 +271,35 @@ enum OpenSshProtection<'a> {
 
 fn parse_openssh_private(
     blob: &[u8],
+    public: &PublicKeyMaterial,
     passphrase: Option<&[u8]>,
-) -> Result<ParsedPrivateKey, SshKeyError> {
+) -> Result<PrivateKey, SshKeyError> {
     let mut reader = SshReader::new(blob);
     if reader.read_exact(OPENSSH_MAGIC.len()) != Some(OPENSSH_MAGIC) {
         return Err(SshKeyError::InvalidPrivateKey);
     }
 
     let cipher_name = reader.read_string().ok_or(SshKeyError::InvalidPrivateKey)?;
-    let cipher = match cipher_name {
-        value if value == OPENSSH_CIPHER_NONE => OpenSshCipher::None,
-        value if value == OPENSSH_CIPHER_AES256_CTR => OpenSshCipher::Aes256Ctr,
-        _ => return Err(SshKeyError::UnsupportedAlgorithm),
-    };
-
     let kdf_name = reader.read_string().ok_or(SshKeyError::InvalidPrivateKey)?;
-    let kdf = match kdf_name {
-        value if value == OPENSSH_KDF_NONE => OpenSshKdf::None,
-        value if value == OPENSSH_KDF_BCRYPT => OpenSshKdf::Bcrypt,
-        _ => return Err(SshKeyError::UnsupportedAlgorithm),
-    };
-
     let kdf_options = reader.read_string().ok_or(SshKeyError::InvalidPrivateKey)?;
-    let protection = match (cipher, kdf) {
-        (OpenSshCipher::None, OpenSshKdf::None) => {
+    let protection = match (cipher_name, kdf_name) {
+        (OPENSSH_CIPHER_NONE, OPENSSH_KDF_NONE) => {
             if kdf_options.is_empty() {
                 OpenSshProtection::None
             } else {
                 return Err(SshKeyError::InvalidPrivateKey);
             }
         }
-        (OpenSshCipher::Aes256Ctr, OpenSshKdf::Bcrypt) => {
+        (OPENSSH_CIPHER_AES256_CTR, OPENSSH_KDF_BCRYPT) => {
             let mut options = SshReader::new(kdf_options);
             let salt = options
                 .read_string()
                 .ok_or(SshKeyError::InvalidPrivateKey)?;
             let rounds = options.read_u32().ok_or(SshKeyError::InvalidPrivateKey)?;
-            if !options.is_empty() {
+            if !options.is_empty()
+                || !(1..=MAX_BCRYPT_SALT).contains(&salt.len())
+                || !(1..=openssh_bcrypt::DEFAULT_MAX_ROUNDS).contains(&rounds)
+            {
                 return Err(SshKeyError::InvalidPrivateKey);
             }
             OpenSshProtection::Aes256Ctr { salt, rounds }
@@ -428,28 +312,26 @@ fn parse_openssh_private(
         return Err(SshKeyError::InvalidPrivateKey);
     }
     let public_blob = reader.read_string().ok_or(SshKeyError::InvalidPrivateKey)?;
+    let private_block = reader.read_string().ok_or(SshKeyError::InvalidPrivateKey)?;
+    let block_size = match protection {
+        OpenSshProtection::None => NONE_BLOCK_SIZE,
+        OpenSshProtection::Aes256Ctr { .. } => AES_BLOCK_SIZE,
+    };
+    if !reader.is_empty() || !valid_private_block(private_block, block_size) {
+        return Err(SshKeyError::InvalidPrivateKey);
+    }
     let embedded_public = parse_public_blob(public_blob).map_err(|error| match error {
         PublicBlobError::Invalid => SshKeyError::InvalidPrivateKey,
         PublicBlobError::Unsupported => SshKeyError::UnsupportedAlgorithm,
     })?;
-    let private_block = reader.read_string().ok_or(SshKeyError::InvalidPrivateKey)?;
-    if !reader.is_empty() {
-        return Err(SshKeyError::InvalidPrivateKey);
+    if embedded_public != *public {
+        return Err(SshKeyError::KeyMismatch);
     }
 
     match protection {
-        OpenSshProtection::None => {
-            let private = parse_openssh_private_section(private_block, NONE_BLOCK_SIZE, false)?;
-            if private.public_key()? != embedded_public {
-                return Err(SshKeyError::KeyMismatch);
-            }
-            Ok(private)
-        }
+        OpenSshProtection::None => parse_openssh_private_section(private_block, block_size, public),
         OpenSshProtection::Aes256Ctr { salt, rounds } => {
             let passphrase = passphrase.ok_or(SshKeyError::EncryptedKey)?;
-            if private_block.is_empty() || !private_block.len().is_multiple_of(AES_BLOCK_SIZE) {
-                return Err(SshKeyError::EncryptedKey);
-            }
             let mut derived = Zeroizing::new([0; OPENSSH_DERIVED_KEY_LENGTH]);
             openssh_bcrypt::derive_key_into(
                 passphrase,
@@ -463,13 +345,11 @@ fn parse_openssh_private(
             let mut stream = ctr::Ctr128BE::<aes::Aes256>::new_from_slices(key, iv)
                 .map_err(|_| SshKeyError::EncryptedKey)?;
             let mut decrypted = Zeroizing::new(private_block.to_vec());
-            stream.apply_keystream(decrypted.as_mut_slice());
-            let private =
-                parse_openssh_private_section(decrypted.as_slice(), AES_BLOCK_SIZE, true)?;
-            if private.public_key()? != embedded_public {
-                return Err(SshKeyError::KeyMismatch);
-            }
-            Ok(private)
+            stream
+                .try_apply_keystream(decrypted.as_mut_slice())
+                .map_err(|_| SshKeyError::EncryptedKey)?;
+            parse_openssh_private_section(decrypted.as_slice(), block_size, public)
+                .map_err(|_| SshKeyError::EncryptedKey)
         }
     }
 }
@@ -477,39 +357,33 @@ fn parse_openssh_private(
 fn parse_openssh_private_section(
     bytes: &[u8],
     block_size: usize,
-    encrypted: bool,
-) -> Result<ParsedPrivateKey, SshKeyError> {
+    public: &PublicKeyMaterial,
+) -> Result<PrivateKey, SshKeyError> {
     let mut reader = SshReader::new(bytes);
-    let initial_error = if encrypted {
-        SshKeyError::EncryptedKey
-    } else {
-        SshKeyError::InvalidPrivateKey
-    };
-    let first_check = reader.read_u32().ok_or(initial_error)?;
-    let second_check = reader.read_u32().ok_or(initial_error)?;
+    let first_check = reader.read_u32().ok_or(SshKeyError::InvalidPrivateKey)?;
+    let second_check = reader.read_u32().ok_or(SshKeyError::InvalidPrivateKey)?;
     if !bool::from(first_check.ct_eq(&second_check)) {
-        return Err(initial_error);
+        return Err(SshKeyError::InvalidPrivateKey);
     }
 
     let key_type = reader.read_string().ok_or(SshKeyError::InvalidPrivateKey)?;
     let key = match key_type {
-        value if value == SSH_ED25519 => parse_openssh_ed25519(&mut reader, encrypted)?,
+        value if value == SSH_ED25519 => parse_openssh_ed25519(&mut reader)?,
         value if value == SSH_RSA => parse_openssh_rsa(&mut reader)?,
         value if value == SSH_ECDSA_P256 => parse_openssh_p256(&mut reader)?,
         _ => return Err(SshKeyError::UnsupportedAlgorithm),
     };
 
     reader.read_string().ok_or(SshKeyError::InvalidPrivateKey)?;
-    if !valid_padding(reader.remaining(), block_size) {
+    if !valid_padding(bytes, reader.remaining(), block_size) {
         return Err(SshKeyError::InvalidPrivateKey);
     }
+    let key = PrivateKey::from_material(key).map_err(|_| SshKeyError::InvalidPrivateKey)?;
+    public.ensure_matches(&key)?;
     Ok(key)
 }
 
-fn parse_openssh_ed25519(
-    reader: &mut SshReader<'_>,
-    encrypted: bool,
-) -> Result<ParsedPrivateKey, SshKeyError> {
+fn parse_openssh_ed25519(reader: &mut SshReader<'_>) -> Result<PrivateMaterial, SshKeyError> {
     let declared_public =
         copy_array::<32>(reader.read_string().ok_or(SshKeyError::InvalidPrivateKey)?)
             .map_err(|()| SshKeyError::InvalidPrivateKey)?;
@@ -527,21 +401,18 @@ fn parse_openssh_ed25519(
         return Err(SshKeyError::KeyMismatch);
     }
 
-    let mut seed = Zeroizing::new([0_u8; ED25519_SEED_LENGTH]);
-    seed.copy_from_slice(seed_bytes);
-    let key = SigningKey::from_bytes(&seed);
+    let seed = seed_bytes
+        .try_into()
+        .map_err(|_| SshKeyError::InvalidPrivateKey)?;
+    let key = SigningKey::from_bytes(seed);
     let derived_public = key.verifying_key().to_bytes();
     if derived_public != declared_public {
-        return Err(if encrypted {
-            SshKeyError::EncryptedKey
-        } else {
-            SshKeyError::KeyMismatch
-        });
+        return Err(SshKeyError::KeyMismatch);
     }
-    Ok(ParsedPrivateKey::Ed25519(key))
+    Ok(PrivateMaterial::Ed25519(key))
 }
 
-fn parse_openssh_rsa(reader: &mut SshReader<'_>) -> Result<ParsedPrivateKey, SshKeyError> {
+fn parse_openssh_rsa(reader: &mut SshReader<'_>) -> Result<PrivateMaterial, SshKeyError> {
     let modulus = read_private_mpint(reader)?;
     let exponent = read_private_mpint(reader)?;
     let private_exponent = read_private_mpint(reader)?;
@@ -549,73 +420,32 @@ fn parse_openssh_rsa(reader: &mut SshReader<'_>) -> Result<ParsedPrivateKey, Ssh
     let prime1 = read_private_mpint(reader)?;
     let prime2 = read_private_mpint(reader)?;
 
-    // Imported SSH keys choose the modulus-width prime policy unconditionally.
-    // This preserves historically accepted unbalanced factors without
-    // inspecting secret factor widths or retrying a failed narrow import.
-    let key = RsaPrivateKey::from_components_with_wide_primes(
-        (*modulus).clone(),
-        (*exponent).clone(),
-        (*private_exponent).clone(),
-        vec![(*prime1).clone(), (*prime2).clone()],
-    )
-    .map_err(|_| SshKeyError::InvalidPrivateKey)?;
-    let coefficient = key
-        .crt_coefficient()
+    if magnitude_bits(inverse_q_mod_p) > magnitude_bits(modulus).div_ceil(2) {
+        return Err(SshKeyError::InvalidPrivateKey);
+    }
+    let key = two_prime_key(modulus, exponent, private_exponent, prime1, prime2)
         .ok_or(SshKeyError::InvalidPrivateKey)?;
-    let coefficient = Zeroizing::new(coefficient);
-    // The coefficient is private; use the public modulus width for a
-    // fixed-size comparison.
-    let modulus_len = key
-        .n()
-        .as_ref()
-        .to_bytes(ByteOrder::BigEndian)
-        .as_ref()
-        .len();
-    if !big_uints_equal_constant_time(&coefficient, &inverse_q_mod_p, modulus_len) {
+    let coefficient = Zeroizing::new(key.qinv().ok_or(SshKeyError::InvalidPrivateKey)?.retrieve());
+    let expected = Zeroizing::new(
+        BoxedUint::from_be_slice(inverse_q_mod_p, coefficient.bits_precision())
+            .map_err(|_| SshKeyError::InvalidPrivateKey)?,
+    );
+    if !bool::from(coefficient.ct_eq(&expected)) {
         return Err(SshKeyError::InvalidPrivateKey);
     }
 
-    Ok(ParsedPrivateKey::Rsa(key))
+    Ok(PrivateMaterial::Rsa(key))
 }
 
-fn big_uints_equal_constant_time(left: &BoxedUint, right: &BoxedUint, width: usize) -> bool {
-    if width == 0 {
-        return false;
-    }
-    let left_bytes = Zeroizing::new(left.to_bytes(ByteOrder::BigEndian).as_ref().to_vec());
-    let right_bytes = Zeroizing::new(right.to_bytes(ByteOrder::BigEndian).as_ref().to_vec());
-    let Some(left_offset) = width.checked_sub(left_bytes.len()) else {
-        return false;
-    };
-    let Some(right_offset) = width.checked_sub(right_bytes.len()) else {
-        return false;
-    };
-
-    let mut left_padded = Zeroizing::new(vec![0u8; width]);
-    let mut right_padded = Zeroizing::new(vec![0u8; width]);
-    let Some(left_destination) = left_padded.as_mut_slice().get_mut(left_offset..) else {
-        return false;
-    };
-    let Some(right_destination) = right_padded.as_mut_slice().get_mut(right_offset..) else {
-        return false;
-    };
-    left_destination.copy_from_slice(left_bytes.as_slice());
-    right_destination.copy_from_slice(right_bytes.as_slice());
-    bool::from(left_padded.as_slice().ct_eq(right_padded.as_slice()))
-}
-
-fn parse_openssh_p256(reader: &mut SshReader<'_>) -> Result<ParsedPrivateKey, SshKeyError> {
+fn parse_openssh_p256(reader: &mut SshReader<'_>) -> Result<PrivateMaterial, SshKeyError> {
     let curve = reader.read_string().ok_or(SshKeyError::InvalidPrivateKey)?;
     if curve != OPENSSH_P256_CURVE {
         return Err(SshKeyError::UnsupportedAlgorithm);
     }
     let declared_point = reader.read_string().ok_or(SshKeyError::InvalidPrivateKey)?;
-    let public_key = P256PublicKey::from_sec1_bytes(declared_point)
-        .map_err(|_| SshKeyError::InvalidPrivateKey)?;
     if declared_point.len() != P256_POINT_LENGTH || declared_point.first() != Some(&0x04) {
         return Err(SshKeyError::InvalidPrivateKey);
     }
-    let declared_public = p256_public_key_material(&public_key)?;
 
     let scalar = reader
         .read_positive_mpint()
@@ -633,60 +463,51 @@ fn parse_openssh_p256(reader: &mut SshReader<'_>) -> Result<ParsedPrivateKey, Ss
     destination.copy_from_slice(scalar);
     let secret_key = P256SecretKey::from_slice(scalar_bytes.as_slice())
         .map_err(|_| SshKeyError::InvalidPrivateKey)?;
-    let derived_public = p256_public_key_material(&secret_key.public_key())?;
-    if derived_public != declared_public {
+    let signing_key = p256::ecdsa::SigningKey::from(secret_key);
+    if signing_key.verifying_key().to_sec1_point(false).as_bytes() != declared_point {
         return Err(SshKeyError::KeyMismatch);
     }
 
-    Ok(ParsedPrivateKey::P256(secret_key))
+    Ok(PrivateMaterial::P256(signing_key))
 }
 
-fn read_private_mpint(reader: &mut SshReader<'_>) -> Result<Zeroizing<BoxedUint>, SshKeyError> {
-    let bytes = reader
+fn read_private_mpint<'a>(reader: &mut SshReader<'a>) -> Result<&'a [u8], SshKeyError> {
+    reader
         .read_positive_mpint()
-        .ok_or(SshKeyError::InvalidPrivateKey)?;
-    uint_from_be(bytes).map(Zeroizing::new)
+        .ok_or(SshKeyError::InvalidPrivateKey)
 }
 
 fn uint_from_be(bytes: &[u8]) -> Result<BoxedUint, SshKeyError> {
     rsa_uint_from_be(bytes).ok_or(SshKeyError::InvalidPrivateKey)
 }
 
-pub(crate) fn rsa_uint_from_be(bytes: &[u8]) -> Option<BoxedUint> {
-    if bytes.is_empty() || bytes.len() > 2048 {
-        return None;
-    }
-    let precision = u32::try_from(bytes.len().checked_mul(8)?).ok()?;
-    BoxedUint::from_be_slice(bytes, precision).ok()
-}
-
-pub(crate) fn rsa_uint_to_be(value: &BoxedUint) -> Vec<u8> {
-    let bytes = value.to_bytes(ByteOrder::BigEndian);
-    let bytes = bytes.as_ref();
-    let first_nonzero = bytes
-        .iter()
-        .position(|byte| *byte != 0)
-        .unwrap_or(bytes.len());
-    bytes.get(first_nonzero..).unwrap_or_default().to_vec()
-}
-
 fn parse_authorized_public_key(line: &str) -> Result<PublicKeyMaterial, SshKeyError> {
-    let trimmed = line.trim();
-    if trimmed.is_empty() || trimmed.contains(['\r', '\n']) {
+    let record = line
+        .strip_suffix("\r\n")
+        .or_else(|| line.strip_suffix('\n'))
+        .unwrap_or(line);
+    if record.contains(['\r', '\n']) {
         return Err(SshKeyError::InvalidPublicKey);
     }
-    let mut fields = trimmed.split_whitespace();
+    let mut fields = record.split_ascii_whitespace();
     let key_type = fields.next().ok_or(SshKeyError::InvalidPublicKey)?;
     if key_type != "ssh-rsa" && key_type != "ssh-ed25519" && key_type != "ecdsa-sha2-nistp256" {
         return Err(SshKeyError::UnsupportedAlgorithm);
     }
     let encoded = fields.next().ok_or(SshKeyError::InvalidPublicKey)?;
+    if encoded.len() > MAX_PUBLIC_BLOB.div_ceil(3) * 4 {
+        return Err(SshKeyError::LimitExceeded);
+    }
+    if !encoded.len().is_multiple_of(4) {
+        return Err(SshKeyError::InvalidPublicKey);
+    }
+    let padding = usize::from(encoded.ends_with('=')) + usize::from(encoded.ends_with("=="));
+    if encoded.len() / 4 * 3 - padding > MAX_PUBLIC_BLOB {
+        return Err(SshKeyError::LimitExceeded);
+    }
     let blob = STANDARD
         .decode(encoded)
         .map_err(|_| SshKeyError::InvalidPublicKey)?;
-    if blob.is_empty() || blob.len() > pem::MAXIMUM_DECODED_LENGTH {
-        return Err(SshKeyError::InvalidPublicKey);
-    }
     let public = parse_public_blob(&blob).map_err(|error| match error {
         PublicBlobError::Invalid => SshKeyError::InvalidPublicKey,
         PublicBlobError::Unsupported => SshKeyError::UnsupportedAlgorithm,
@@ -704,13 +525,19 @@ enum PublicBlobError {
 }
 
 fn parse_public_blob(blob: &[u8]) -> Result<PublicKeyMaterial, PublicBlobError> {
+    if blob.len() > MAX_PUBLIC_BLOB {
+        return Err(PublicBlobError::Invalid);
+    }
     let mut reader = SshReader::new(blob);
     let key_type = reader.read_string().ok_or(PublicBlobError::Invalid)?;
     let public = match key_type {
         value if value == SSH_ED25519 => {
             let bytes = copy_array::<32>(reader.read_string().ok_or(PublicBlobError::Invalid)?)
                 .map_err(|()| PublicBlobError::Invalid)?;
-            VerifyingKey::from_bytes(&bytes).map_err(|_| PublicBlobError::Invalid)?;
+            let key = VerifyingKey::from_bytes(&bytes).map_err(|_| PublicBlobError::Invalid)?;
+            if key.is_weak() || key.to_edwards().compress().to_bytes() != bytes {
+                return Err(PublicBlobError::Invalid);
+            }
             PublicKeyMaterial::Ed25519(bytes)
         }
         value if value == SSH_RSA => {
@@ -720,9 +547,13 @@ fn parse_public_blob(blob: &[u8]) -> Result<PublicKeyMaterial, PublicBlobError> 
             let modulus = reader
                 .read_positive_mpint()
                 .ok_or(PublicBlobError::Invalid)?;
+            if exponent.len() > 5 {
+                return Err(PublicBlobError::Invalid);
+            }
             let key = RsaPublicKey::new_with_size_limits(
                 uint_from_be(modulus).map_err(|_| PublicBlobError::Invalid)?,
                 uint_from_be(exponent).map_err(|_| PublicBlobError::Invalid)?,
+                // Accept a syntactically valid blob so private-key policy supplies the error.
                 1024..=16_384,
             )
             .map_err(|_| PublicBlobError::Invalid)?;
@@ -764,50 +595,49 @@ fn p256_public_key_material(key: &P256PublicKey) -> Result<PublicKeyMaterial, Ss
     Ok(PublicKeyMaterial::P256(point))
 }
 
-struct SshReader<'a> {
-    remaining: &'a [u8],
-}
+struct SshReader<'a>(Reader<'a>);
 
 impl<'a> SshReader<'a> {
     fn new(bytes: &'a [u8]) -> Self {
-        Self { remaining: bytes }
+        Self(Reader::new(bytes))
     }
 
     fn read_exact(&mut self, length: usize) -> Option<&'a [u8]> {
-        let value = self.remaining.get(..length)?;
-        self.remaining = self.remaining.get(length..)?;
-        Some(value)
+        self.0.take(length).ok()
     }
 
     fn read_string(&mut self) -> Option<&'a [u8]> {
-        let length = self.read_u32()?;
-        let length = usize::try_from(length).ok()?;
-        let value = self.read_exact(length)?;
-        Some(value)
+        self.0.read_string().ok()
     }
 
     fn read_u32(&mut self) -> Option<u32> {
-        let bytes: [u8; 4] = copy_array(self.read_exact(4)?).ok()?;
-        Some(u32::from_be_bytes(bytes))
+        self.0.read_uint32().ok()
     }
 
     fn read_positive_mpint(&mut self) -> Option<&'a [u8]> {
-        positive_mpint_magnitude(self.read_string()?).ok()
+        self.0.read_positive_mpint_magnitude().ok()
     }
 
     fn remaining(&self) -> &'a [u8] {
-        self.remaining
+        self.0.remaining()
     }
 
     fn is_empty(&self) -> bool {
-        self.remaining.is_empty()
+        self.0.is_empty()
     }
 }
 
-fn valid_padding(padding: &[u8], block_size: usize) -> bool {
-    padding.iter().enumerate().all(|(index, byte)| {
-        u8::try_from(index % block_size + 1).is_ok_and(|expected| expected == *byte)
-    })
+fn valid_private_block(block: &[u8], block_size: usize) -> bool {
+    block.len() >= 16 && block.len().is_multiple_of(block_size)
+}
+
+fn valid_padding(block: &[u8], padding: &[u8], block_size: usize) -> bool {
+    valid_private_block(block, block_size)
+        && padding.len() < block_size
+        && padding
+            .iter()
+            .copied()
+            .eq(1..=u8::try_from(padding.len()).unwrap_or_default())
 }
 
 fn copy_array<const N: usize>(bytes: &[u8]) -> Result<[u8; N], ()> {
@@ -820,62 +650,45 @@ fn decode_openssh_pem(input: &str) -> Result<Zeroizing<Vec<u8>>, SshKeyError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        OPENSSH_MAGIC, ParsedPrivateKey, SshKeyError, SshKeyToX509, X509KeyPair,
-        ssh_keypair_to_x509,
-    };
+    use super::{OPENSSH_MAGIC, SshKeyError, SshKeyToX509, ssh_keypair_to_x509, valid_padding};
     use crate::pem;
+    use crate::rsa_components::{encode_pkcs1, encode_pkcs8};
     use base64::Engine as _;
     use base64::engine::general_purpose::STANDARD;
     use ed25519_dalek::{
         SigningKey, VerifyingKey,
         pkcs8::{DecodePrivateKey as _, DecodePublicKey as _},
     };
-    use rsa::pkcs1::der::{Decode as _, asn1::AsUintRef as _};
-    use rsa::traits::{PrivateKeyParts as _, PublicKeyParts as _};
-    use rsa::{PrivateKey, pkcs1::EncodeRsaPrivateKey as _, pkcs8::EncodePrivateKey as _};
-    use sha2::Digest as _;
-    use zeroize::Zeroizing;
+    use pkcs1::der::{Decode as _, asn1::AsUintRef as _};
+    use rsa::PrivateKey;
+    use rsa::traits::PublicKeyParts as _;
 
     #[test]
-    fn key_pair_debug_redacts_private_der_and_pem() {
-        let pair = X509KeyPair {
-            certificate_der: Vec::new(),
-            certificate_pem: String::new(),
-            private_key_der: Zeroizing::new(b"private-der-canary".to_vec()),
-            private_key_pem: Zeroizing::new("private-pem-canary".to_owned()),
-            public_key_der: Vec::new(),
-            public_key_pem: String::new(),
-        };
-        let debug = format!("{pair:?}");
-        assert!(!debug.contains("private-der-canary"));
-        assert!(!debug.contains("private-pem-canary"));
-        assert!(debug.contains("[REDACTED]"));
+    fn private_block_padding_is_aligned_minimal_and_incrementing() {
+        for size in [8, 16] {
+            assert!(valid_padding(&[0; 32], &[], size));
+            assert!(valid_padding(&[0; 32], &[1, 2, 3], size));
+            assert!(!valid_padding(&[0; 31], &[1, 2, 3], size));
+            assert!(!valid_padding(&[0; 32], &[1, 2, 1], size));
+            assert!(!valid_padding(
+                &[0; 32],
+                &(1..=16).collect::<Vec<_>>(),
+                size
+            ));
+        }
     }
 
     #[test]
-    fn rsa_pkcs_conversions_and_sha2_ssh_signatures_round_trip() {
+    fn balanced_rsa_pkcs_imports_and_signs_certificates() {
         let mut rng = getrandom::rand_core::UnwrapErr(getrandom::SysRng);
         let private_key = PrivateKey::new(&mut rng, 2048).expect("test RSA key generation");
 
-        let pkcs8 = private_key
-            .to_pkcs8_der()
-            .expect("RSA key should encode as PKCS#8");
-        let parsed_pkcs8 = super::parse_pkcs8_private(&Zeroizing::new(pkcs8.as_bytes().to_vec()))
-            .expect("PKCS#8 RSA key should parse");
-        assert!(matches!(parsed_pkcs8, ParsedPrivateKey::Rsa(_)));
-
-        let pkcs1 = private_key
-            .to_pkcs1_der()
-            .expect("RSA key should encode as PKCS#1");
-        let parsed_pkcs1 = super::parse_pkcs1_private(&Zeroizing::new(pkcs1.as_bytes().to_vec()))
-            .expect("PKCS#1 RSA key should parse");
-        assert!(matches!(parsed_pkcs1, ParsedPrivateKey::Rsa(_)));
-
+        let pkcs8 = encode_pkcs8(&private_key).expect("RSA key should encode as PKCS#8");
+        let pkcs1 = encode_pkcs1(&private_key).expect("RSA key should encode as PKCS#1");
         let public_key = private_key.to_public_key();
-        let pkcs1_pem = pem::encode("RSA PRIVATE KEY", pkcs1.as_bytes())
+        let pkcs1_pem = pem::encode_zeroizing("RSA PRIVATE KEY", pkcs1.as_bytes())
             .expect("PKCS#1 RSA key should encode as PEM");
-        let pkcs8_pem = pem::encode("PRIVATE KEY", pkcs8.as_bytes())
+        let pkcs8_pem = pem::encode_zeroizing("PRIVATE KEY", pkcs8.as_bytes())
             .expect("PKCS#8 RSA key should encode as PEM");
         let mut ssh_pub_blob = ssh_string(b"ssh-rsa");
         ssh_pub_blob.extend_from_slice(&ssh_mpint(&super::rsa_uint_to_be(public_key.e())));
@@ -884,109 +697,23 @@ mod tests {
         for pem_key in [&pkcs1_pem, &pkcs8_pem] {
             let pair = ssh_keypair_to_x509(pem_key, &authorized_rsa, &request(), None)
                 .expect("balanced RSA key pair should convert to X.509");
-            assert!(
-                pair.certificate_pem
-                    .starts_with("-----BEGIN CERTIFICATE-----\n")
-            );
+            pair.certificate()
+                .verify_signature_with(&pair.public_key())
+                .unwrap();
         }
-
-        let message = b"SSH RSA signature verification";
-        for (algorithm, digest, padding) in [
-            (
-                "rsa-sha2-256",
-                sha2::Sha256::digest(message).to_vec(),
-                rsa::Pkcs1v15Sign::new::<sha2::Sha256>(),
-            ),
-            (
-                "rsa-sha2-512",
-                sha2::Sha512::digest(message).to_vec(),
-                rsa::Pkcs1v15Sign::new::<sha2::Sha512>(),
-            ),
-        ] {
-            let signature = private_key.sign(padding, &digest).expect("RSA signing");
-            let mut blob = ssh_string(algorithm.as_bytes());
-            blob.extend_from_slice(&ssh_string(&signature));
-            crate::ssh_cert::verify_rsa(&public_key, &blob, message)
-                .expect("SHA-2 SSH RSA signature should verify");
-
-            let mut corrupted_signature = signature.clone();
-            let byte = corrupted_signature
-                .last_mut()
-                .expect("RSA signature is nonempty");
-            *byte ^= 1;
-            let mut corrupted_blob = ssh_string(algorithm.as_bytes());
-            corrupted_blob.extend_from_slice(&ssh_string(&corrupted_signature));
+        // Keep the key and its public values unchanged. Check each supplied
+        // CRT field instead of accepting a silently recomputed tuple.
+        let parts = pkcs1::RsaPrivateKeyRef::from_der(pkcs1.as_bytes()).unwrap();
+        for component in [parts.exponent1, parts.exponent2, parts.coefficient] {
+            let component = component.as_uint_ref().as_bytes();
+            let end =
+                component.as_ptr().addr() - pkcs1.as_bytes().as_ptr().addr() + component.len();
+            let mut inconsistent = pkcs1.to_bytes();
+            inconsistent[end - 1] ^= 1;
+            let inconsistent = pem::encode_zeroizing("RSA PRIVATE KEY", &inconsistent).unwrap();
             assert_eq!(
-                crate::ssh_cert::verify_rsa(&public_key, &corrupted_blob, message),
-                Err(crate::ssh_cert::CertificateError::InvalidSignature)
-            );
-            assert_eq!(
-                crate::ssh_cert::verify_rsa(&public_key, &blob, b"modified signed bytes"),
-                Err(crate::ssh_cert::CertificateError::InvalidSignature)
-            );
-        }
-    }
-
-    #[test]
-    fn internal_rsa_parsers_preserve_unbalanced_fixture_components() {
-        const PKCS1_PEM: &str = include_str!("../tests/data/rsa-unbalanced-pkcs1.pem");
-        const PKCS8_PEM: &str = include_str!("../tests/data/rsa-unbalanced-pkcs8.pem");
-        const OPENSSH_PEM: &str = include_str!("../tests/data/rsa-unbalanced-openssh.pem");
-
-        let pkcs1_der =
-            crate::pem::decode(PKCS1_PEM, "RSA PRIVATE KEY").expect("test PKCS#1 fixture PEM");
-        let expected =
-            rsa::pkcs1::RsaPrivateKeyRef::from_der(&pkcs1_der).expect("test PKCS#1 fixture DER");
-        let parsed_pkcs1 = super::rsa_private_key_from_pkcs1(&pkcs1_der)
-            .expect("internal PKCS#1 parser accepts unbalanced fixture");
-
-        let pkcs8_der =
-            crate::pem::decode(PKCS8_PEM, "PRIVATE KEY").expect("test PKCS#8 fixture PEM");
-        let ParsedPrivateKey::Rsa(parsed_pkcs8) =
-            super::parse_pkcs8_private(&Zeroizing::new(pkcs8_der))
-                .expect("internal PKCS#8 parser accepts unbalanced fixture")
-        else {
-            panic!("PKCS#8 fixture should parse as RSA");
-        };
-
-        let openssh_blob =
-            super::decode_openssh_pem(OPENSSH_PEM).expect("test OpenSSH fixture PEM");
-        let ParsedPrivateKey::Rsa(parsed_openssh) =
-            super::parse_openssh_private(&openssh_blob, None)
-                .expect("internal OpenSSH parser accepts unbalanced fixture")
-        else {
-            panic!("OpenSSH fixture should parse as RSA");
-        };
-
-        for parsed in [&parsed_pkcs1, &parsed_pkcs8, &parsed_openssh] {
-            assert_eq!(
-                super::rsa_uint_to_be(parsed.n().as_ref()),
-                expected.modulus.as_uint_ref().as_bytes()
-            );
-            assert_eq!(
-                super::rsa_uint_to_be(parsed.e()),
-                expected.public_exponent.as_uint_ref().as_bytes()
-            );
-            assert_eq!(
-                super::rsa_uint_to_be(parsed.d()),
-                expected.private_exponent.as_uint_ref().as_bytes()
-            );
-            assert_eq!(parsed.primes().len(), 2);
-            assert_eq!(
-                super::rsa_uint_to_be(parsed.primes()[0].as_ref()),
-                expected.prime1.as_uint_ref().as_bytes()
-            );
-            assert_eq!(
-                super::rsa_uint_to_be(parsed.primes()[1].as_ref()),
-                expected.prime2.as_uint_ref().as_bytes()
-            );
-            assert_eq!(
-                parsed
-                    .primes()
-                    .iter()
-                    .map(|prime| prime.as_ref().bit_width())
-                    .collect::<Vec<_>>(),
-                [512, 1536]
+                ssh_keypair_to_x509(&inconsistent, &authorized_rsa, &request(), None).unwrap_err(),
+                SshKeyError::InvalidPrivateKey
             );
         }
     }
@@ -1083,10 +810,11 @@ mod tests {
         let result = ssh_keypair_to_x509(&private_key, &public_key, &request(), None)
             .expect("OpenSSH Ed25519 key pair should convert");
 
-        let decoded = SigningKey::from_pkcs8_pem(&result.private_key_pem)
-            .expect("generated PKCS#8 Ed25519 key should decode");
+        let der = result.private_key().to_pkcs8_der().unwrap();
+        let decoded =
+            SigningKey::from_pkcs8_der(&der).expect("generated PKCS#8 Ed25519 key should decode");
         assert_eq!(decoded.to_bytes(), seed);
-        let public = VerifyingKey::from_public_key_pem(&result.public_key_pem)
+        let public = VerifyingKey::from_public_key_der(result.public_key().as_spki_der())
             .expect("generated SubjectPublicKeyInfo should decode");
         assert_eq!(
             public.to_bytes(),
@@ -1094,9 +822,12 @@ mod tests {
         );
         assert!(
             result
-                .certificate_pem
+                .certificate()
+                .to_pem()
+                .unwrap()
                 .starts_with("-----BEGIN CERTIFICATE-----\n")
         );
+        assert!(format!("{result:?}").contains("[REDACTED]"));
     }
 
     #[test]
@@ -1105,8 +836,8 @@ mod tests {
         let private_key = build_unencrypted_openssh(&seed);
         let public_key = authorized_ed25519(&seed_range(64));
         assert_eq!(
-            ssh_keypair_to_x509(&private_key, &public_key, &request(), None),
-            Err(SshKeyError::KeyMismatch)
+            ssh_keypair_to_x509(&private_key, &public_key, &request(), None).unwrap_err(),
+            SshKeyError::KeyMismatch
         );
     }
 
@@ -1114,7 +845,8 @@ mod tests {
     fn encrypted_openssh_requires_passphrase() {
         let seed = seed_range(32);
         let public_blob = ed25519_public_blob(&seed);
-        let private_section = ed25519_private_section(&seed);
+        let mut private_section = ed25519_private_section(&seed);
+        private_section.resize(private_section.len().next_multiple_of(16), 0);
         let mut kdf_options = ssh_string(b"test salt");
         kdf_options.extend_from_slice(&1_u32.to_be_bytes());
 
@@ -1130,8 +862,8 @@ mod tests {
         let public_key = authorized_ed25519(&seed);
 
         assert_eq!(
-            ssh_keypair_to_x509(&private_key, &public_key, &request(), None),
-            Err(SshKeyError::EncryptedKey)
+            ssh_keypair_to_x509(&private_key, &public_key, &request(), None).unwrap_err(),
+            SshKeyError::EncryptedKey
         );
     }
 }

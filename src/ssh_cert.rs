@@ -1,8 +1,8 @@
 //! OpenSSH certificate parsing and verification.
 //!
 //! This module implements the OpenSSH certificate formats for Ed25519, RSA,
-//! and the NIST P-256, P-384, and P-521 ECDSA curves, plus Go-vendor ML-DSA
-//! certificates for the three draft-08 parameter sets. Certificate subjects
+//! and the NIST P-256, P-384, and P-521 ECDSA curves. Enable `ssh-mldsa`
+//! for Go-vendor ML-DSA and composite certificates. Certificate subjects
 //! and signature keys are represented as normal public-key blobs; a signature
 //! key must not itself be a certificate. The verification boundary accepts a
 //! raw 32-byte Ed25519 point or an `ssh-ed25519` blob for an Ed25519 CA. Other
@@ -13,7 +13,7 @@
 //! are the raw certificate prefix through the end of the signature-key string;
 //! they are not wrapped in another SSH string before verification.
 
-use std::fmt;
+use std::{fmt, net::IpAddr};
 
 use ed25519_dalek;
 use p256;
@@ -26,7 +26,7 @@ use rsa;
 use rsa::traits::PublicKeyParts as _;
 use sha2::{self, Digest};
 
-use crate::ssh_keypair::rsa_uint_to_be;
+use crate::rsa_components::uint_to_be as rsa_uint_to_be;
 pub use crate::ssh_wire::WireError;
 use crate::ssh_wire::{Reader, Writer};
 
@@ -39,6 +39,15 @@ const P384_SCALAR_LENGTH: usize = 48;
 const P521_SCALAR_LENGTH: usize = 66;
 const RSA_SHA2_256: &str = "rsa-sha2-256";
 const RSA_SHA2_512: &str = "rsa-sha2-512";
+
+/// Maximum complete OpenSSH certificate wire size.
+pub const MAX_CERTIFICATE_BYTES: usize = 1024 * 1024;
+/// Maximum principals per certificate.
+pub const MAX_PRINCIPALS: usize = 256;
+/// Maximum critical options per certificate.
+pub const MAX_OPTIONS: usize = 256;
+/// Maximum extensions per certificate.
+pub const MAX_EXTENSIONS: usize = 256;
 
 /// The plain Ed25519 public-key and signature algorithm.
 pub const SSH_ED25519: &str = "ssh-ed25519";
@@ -94,10 +103,15 @@ pub const SUPPORTED_CERTIFICATE_ALGORITHMS: &[&str] = &[
     SSH_ECDSA_SHA2_NISTP256_CERT_V01,
     SSH_ECDSA_SHA2_NISTP384_CERT_V01,
     SSH_ECDSA_SHA2_NISTP521_CERT_V01,
+    #[cfg(feature = "ssh-mldsa")]
     SSH_MLDSA44_ED25519_CERT,
+    #[cfg(feature = "ssh-mldsa")]
     SSH_MLDSA87_P384_CERT,
+    #[cfg(feature = "ssh-mldsa")]
     SSH_MLDSA44_CERT_V01,
+    #[cfg(feature = "ssh-mldsa")]
     SSH_MLDSA65_CERT_V01,
+    #[cfg(feature = "ssh-mldsa")]
     SSH_MLDSA87_CERT_V01,
 ];
 
@@ -154,6 +168,7 @@ impl CertificateType {
 /// Error values never contain certificate bytes, option data, public-key
 /// points, or signature bytes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum CertificateError {
     /// An RFC 4251 primitive was malformed, truncated, or oversized.
     Wire(WireError),
@@ -173,8 +188,16 @@ pub enum CertificateError {
     InvalidValidityWindow,
     /// A critical option is malformed.
     InvalidCriticalOption,
-    /// An extension name or value is malformed.
-    InvalidExtension,
+    /// A critical option contains invalid SSH framing.
+    CriticalOptionWire(WireError),
+    /// An extension contains invalid SSH framing.
+    ExtensionWire(WireError),
+    /// The certificate or one of its nested lists exceeds its size limit.
+    LimitExceeded,
+    /// An RSA subject or CA modulus is smaller than allowed by policy.
+    RsaKeyTooSmall,
+    /// The client address is outside the signed `source-address` ranges.
+    SourceAddressMismatch,
     /// An option or extension name is not valid UTF-8.
     InvalidOptionName,
     /// An option or extension name occurs more than once.
@@ -225,7 +248,22 @@ impl fmt::Display for CertificateError {
             Self::InvalidCriticalOption => {
                 formatter.write_str("SSH certificate critical option is invalid")
             }
-            Self::InvalidExtension => formatter.write_str("SSH certificate extension is invalid"),
+            Self::CriticalOptionWire(error) => {
+                write!(
+                    formatter,
+                    "SSH certificate critical option wire error: {error}"
+                )
+            }
+            Self::ExtensionWire(error) => {
+                write!(formatter, "SSH certificate extension wire error: {error}")
+            }
+            Self::LimitExceeded => formatter.write_str("SSH certificate exceeds a size limit"),
+            Self::RsaKeyTooSmall => {
+                formatter.write_str("SSH certificate RSA key is below the policy minimum")
+            }
+            Self::SourceAddressMismatch => {
+                formatter.write_str("client IP does not match the SSH certificate source-address")
+            }
             Self::InvalidOptionName => {
                 formatter.write_str("SSH certificate option name is invalid")
             }
@@ -266,7 +304,9 @@ impl fmt::Display for CertificateError {
 impl std::error::Error for CertificateError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Wire(error) => Some(error),
+            Self::Wire(error) | Self::CriticalOptionWire(error) | Self::ExtensionWire(error) => {
+                Some(error)
+            }
             _ => None,
         }
     }
@@ -322,10 +362,15 @@ impl fmt::Debug for CertificateOption {
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum CertificateAlgorithm {
+    #[cfg(feature = "ssh-mldsa")]
     Mldsa44Ed25519,
+    #[cfg(feature = "ssh-mldsa")]
     Mldsa87P384,
+    #[cfg(feature = "ssh-mldsa")]
     Mldsa44,
+    #[cfg(feature = "ssh-mldsa")]
     Mldsa65,
+    #[cfg(feature = "ssh-mldsa")]
     Mldsa87,
     Ed25519,
     Rsa,
@@ -337,10 +382,15 @@ enum CertificateAlgorithm {
 impl CertificateAlgorithm {
     fn from_name(name: &[u8]) -> Option<Self> {
         match name {
+            #[cfg(feature = "ssh-mldsa")]
             value if value == SSH_MLDSA44_ED25519_CERT.as_bytes() => Some(Self::Mldsa44Ed25519),
+            #[cfg(feature = "ssh-mldsa")]
             value if value == SSH_MLDSA87_P384_CERT.as_bytes() => Some(Self::Mldsa87P384),
+            #[cfg(feature = "ssh-mldsa")]
             value if value == SSH_MLDSA44_CERT_V01.as_bytes() => Some(Self::Mldsa44),
+            #[cfg(feature = "ssh-mldsa")]
             value if value == SSH_MLDSA65_CERT_V01.as_bytes() => Some(Self::Mldsa65),
+            #[cfg(feature = "ssh-mldsa")]
             value if value == SSH_MLDSA87_CERT_V01.as_bytes() => Some(Self::Mldsa87),
             value if value == SSH_ED25519_CERT_V01.as_bytes() => Some(Self::Ed25519),
             value if value == SSH_RSA_CERT_V01.as_bytes() => Some(Self::Rsa),
@@ -353,10 +403,15 @@ impl CertificateAlgorithm {
 
     const fn name(self) -> &'static str {
         match self {
+            #[cfg(feature = "ssh-mldsa")]
             Self::Mldsa44Ed25519 => SSH_MLDSA44_ED25519_CERT,
+            #[cfg(feature = "ssh-mldsa")]
             Self::Mldsa87P384 => SSH_MLDSA87_P384_CERT,
+            #[cfg(feature = "ssh-mldsa")]
             Self::Mldsa44 => SSH_MLDSA44_CERT_V01,
+            #[cfg(feature = "ssh-mldsa")]
             Self::Mldsa65 => SSH_MLDSA65_CERT_V01,
+            #[cfg(feature = "ssh-mldsa")]
             Self::Mldsa87 => SSH_MLDSA87_CERT_V01,
             Self::Ed25519 => SSH_ED25519_CERT_V01,
             Self::Rsa => SSH_RSA_CERT_V01,
@@ -368,10 +423,15 @@ impl CertificateAlgorithm {
 
     const fn public_key_algorithm(self) -> &'static str {
         match self {
+            #[cfg(feature = "ssh-mldsa")]
             Self::Mldsa44Ed25519 => SSH_MLDSA44_ED25519,
+            #[cfg(feature = "ssh-mldsa")]
             Self::Mldsa87P384 => SSH_MLDSA87_P384,
+            #[cfg(feature = "ssh-mldsa")]
             Self::Mldsa44 => "ssh-mldsa-44",
+            #[cfg(feature = "ssh-mldsa")]
             Self::Mldsa65 => "ssh-mldsa-65",
+            #[cfg(feature = "ssh-mldsa")]
             Self::Mldsa87 => "ssh-mldsa-87",
             Self::Ed25519 => SSH_ED25519,
             Self::Rsa => SSH_RSA,
@@ -395,6 +455,7 @@ impl CertificateAlgorithm {
 struct SubjectPublicKey {
     blob: Vec<u8>,
     ed25519_point: Option<[u8; ED25519_PUBLIC_KEY_LENGTH]>,
+    rsa_bits: Option<u32>,
 }
 
 /// A structurally parsed OpenSSH certificate.
@@ -522,12 +583,6 @@ impl Certificate {
 
     /// Returns the normal SSH public-key blob recorded as the signature key.
     #[must_use]
-    pub fn signature_key(&self) -> &[u8] {
-        &self.signature_key
-    }
-
-    /// Returns the normal SSH public-key blob recorded as the signature key.
-    #[must_use]
     pub fn signature_key_blob(&self) -> &[u8] {
         &self.signature_key
     }
@@ -580,8 +635,8 @@ impl fmt::Display for Certificate {
 /// A certificate that passed signature, type, principal, time, and
 /// critical-option policy verification.
 ///
-/// The type has no public constructor and does not retain detached signature
-/// bytes.
+/// Does not prove possession of the subject key, check revocation, or enforce
+/// application-specific critical options. See [`VerificationPolicy`].
 #[derive(Clone, Eq, PartialEq)]
 pub struct VerifiedCertificate {
     certificate: Certificate,
@@ -648,6 +703,17 @@ pub fn parse_certificate(certificate: &[u8]) -> Result<Certificate, CertificateE
     Ok(parse_certificate_internal(certificate)?.certificate)
 }
 
+#[cfg(feature = "inspect")]
+pub(crate) fn verify_embedded_key(wire: &[u8]) -> Result<Certificate, CertificateError> {
+    let parsed = parse_certificate_internal(wire)?;
+    verify_public_key_signature(
+        &parsed.signature_key,
+        parsed.signature_blob,
+        &wire[..parsed.signed_len],
+    )?;
+    Ok(parsed.certificate)
+}
+
 /// Parses and verifies an OpenSSH certificate.
 ///
 /// `ca_public_key` may be either a raw 32-byte Ed25519 point or a complete
@@ -655,8 +721,9 @@ pub fn parse_certificate(certificate: &[u8]) -> Result<Certificate, CertificateE
 /// supplied as their normal public-key blobs. The certificate's signature
 /// must verify strictly with the embedded signature key, which must identify
 /// the same key as `ca_public_key`. `allowed_critical_options` is an explicit
-/// allow list: every critical option name must occur in it, while unknown
-/// extensions are retained and ignored for authorization. `now` is a Unix
+/// allowlist; callers must enforce all allowed restrictions. Prefer
+/// [`verify_certificate_with_policy`] to enforce `source-address` against a
+/// client IP. Unknown extensions are retained and ignored for authorization. `now` is a Unix
 /// timestamp in seconds and must satisfy `valid_after <= now < valid_before`.
 ///
 /// The expected principal is compared byte-for-byte with one of the nested
@@ -677,25 +744,119 @@ pub fn verify_certificate(
     allowed_critical_options: &[&str],
     ca_public_key: &[u8],
 ) -> Result<VerifiedCertificate, CertificateError> {
-    let parsed = parse_certificate_internal(certificate)?;
-    let ca_key = decode_ca_public_key(ca_public_key)?;
+    verify_certificate_with_policy(
+        certificate,
+        &VerificationPolicy::new(ca_public_key, expected_type, expected_principal, now)
+            .allowed_critical_options(allowed_critical_options),
+    )
+}
 
-    if parsed.certificate.signature_key != ca_key.blob {
+/// CA pin and application policy for verifying an OpenSSH certificate.
+///
+/// Critical options are rejected by default. If you allow `force-command`,
+/// enforce that command before granting access. If you allow `source-address`
+/// without setting [`Self::client_ip`], enforce the address restriction yourself.
+/// You must understand and enforce any other explicitly allowed critical option.
+#[derive(Clone, Copy, Debug)]
+pub struct VerificationPolicy<'a> {
+    expected_ca_key_blob: &'a [u8],
+    expected_type: CertificateType,
+    expected_principal: &'a str,
+    now: u64,
+    allowed_critical_options: &'a [&'a str],
+    client_ip: Option<IpAddr>,
+    allow_legacy_1024_rsa: bool,
+}
+
+impl<'a> VerificationPolicy<'a> {
+    /// Pins a trusted CA blob (or raw 32-byte Ed25519 key), role, principal,
+    /// and Unix timestamp in seconds. Rejects all critical options and RSA
+    /// keys below 2048 bits by default.
+    #[must_use]
+    pub const fn new(
+        expected_ca_key_blob: &'a [u8],
+        expected_type: CertificateType,
+        expected_principal: &'a str,
+        now: u64,
+    ) -> Self {
+        Self {
+            expected_ca_key_blob,
+            expected_type,
+            expected_principal,
+            now,
+            allowed_critical_options: &[],
+            client_ip: None,
+            allow_legacy_1024_rsa: false,
+        }
+    }
+
+    /// Replaces the critical-option allowlist. See the enforcement obligations
+    /// on [`VerificationPolicy`] before allowing any names.
+    #[must_use]
+    pub const fn allowed_critical_options(mut self, names: &'a [&'a str]) -> Self {
+        self.allowed_critical_options = names;
+        self
+    }
+
+    /// Enforces `source-address`, if present and allowed, against this client IP.
+    #[must_use]
+    pub const fn client_ip(mut self, ip: IpAddr) -> Self {
+        self.client_ip = Some(ip);
+        self
+    }
+
+    /// Lowers the minimum RSA modulus size to 1024 bits for both subject and CA.
+    /// Only enable this for deliberate legacy interoperability.
+    #[must_use]
+    pub const fn allow_legacy_1024_rsa(mut self, allow: bool) -> Self {
+        self.allow_legacy_1024_rsa = allow;
+        self
+    }
+}
+
+/// Verifies the CA signature and applies the supplied OpenSSH certificate policy.
+///
+/// Checks the pinned CA, exact principal, certificate role, and half-open
+/// validity interval. See [`VerificationPolicy`] for critical-option handling.
+///
+/// # Errors
+/// Rejects malformed certificates, unsupported or weak keys, invalid signatures,
+/// and certificates that do not satisfy the supplied policy.
+pub fn verify_certificate_with_policy(
+    wire: &[u8],
+    policy: &VerificationPolicy<'_>,
+) -> Result<VerifiedCertificate, CertificateError> {
+    let parsed = parse_certificate_internal(wire)?;
+    let expected = policy.expected_ca_key_blob;
+    if expected.is_empty() || expected.len() > MAX_CERTIFICATE_BYTES {
+        return Err(CertificateError::InvalidCaPublicKey);
+    }
+    let pinned = match &parsed.signature_key {
+        PublicKeyKind::Ed25519(key) if expected.len() == ED25519_PUBLIC_KEY_LENGTH => {
+            key.as_bytes() == expected
+        }
+        _ => parsed.certificate.signature_key_blob() == expected,
+    };
+    if !pinned {
         return Err(CertificateError::SignatureKeyMismatch);
     }
 
-    verify_public_key_signature(
-        &ca_key,
-        &parsed.signature_blob,
-        &certificate[..parsed.signed_len],
-    )?;
+    if !policy.allow_legacy_1024_rsa
+        && (matches!(&parsed.signature_key, PublicKeyKind::Rsa(key) if key.n().bit_width_vartime() < 2048)
+            || parsed
+                .certificate
+                .subject_public_key
+                .rsa_bits
+                .is_some_and(|bits| bits < 2048))
+    {
+        return Err(CertificateError::RsaKeyTooSmall);
+    }
 
-    verify_policy(
-        &parsed.certificate,
-        expected_type,
-        expected_principal,
-        now,
-        allowed_critical_options,
+    verify_policy(&parsed.certificate, policy)?;
+    verify_public_key_signature(
+        &parsed.signature_key,
+        parsed.signature_blob,
+        &wire[..parsed.signed_len],
     )?;
 
     Ok(VerifiedCertificate {
@@ -703,10 +864,11 @@ pub fn verify_certificate(
     })
 }
 
-struct ParsedCertificate {
+struct ParsedCertificate<'a> {
     certificate: Certificate,
     signed_len: usize,
-    signature_blob: Vec<u8>,
+    signature_blob: &'a [u8],
+    signature_key: PublicKeyKind,
 }
 
 struct ParsedCriticalOptions {
@@ -716,14 +878,17 @@ struct ParsedCriticalOptions {
 }
 
 enum PublicKeyKind {
+    #[cfg(feature = "ssh-mldsa")]
     Mldsa44Ed25519 {
-        mldsa: Vec<u8>,
+        mldsa: Box<ml_dsa::VerifyingKey<ml_dsa::MlDsa44>>,
         ed25519: ed25519_dalek::VerifyingKey,
     },
+    #[cfg(feature = "ssh-mldsa")]
     Mldsa87P384 {
-        mldsa: Vec<u8>,
+        mldsa: Box<ml_dsa::VerifyingKey<ml_dsa::MlDsa87>>,
         p384: p384::ecdsa::VerifyingKey,
     },
+    #[cfg(feature = "ssh-mldsa")]
     Mldsa(&'static str, Vec<u8>),
     Ed25519(ed25519_dalek::VerifyingKey),
     Rsa(rsa::PublicKey),
@@ -732,12 +897,10 @@ enum PublicKeyKind {
     EcdsaP521(p521::ecdsa::VerifyingKey),
 }
 
-struct DecodedPublicKey {
-    blob: Vec<u8>,
-    kind: PublicKeyKind,
-}
-
-fn parse_certificate_internal(input: &[u8]) -> Result<ParsedCertificate, CertificateError> {
+fn parse_certificate_internal(input: &[u8]) -> Result<ParsedCertificate<'_>, CertificateError> {
+    if input.len() > MAX_CERTIFICATE_BYTES {
+        return Err(CertificateError::LimitExceeded);
+    }
     let mut reader = Reader::new(input);
     let algorithm = CertificateAlgorithm::from_name(reader.read_string()?)
         .ok_or(CertificateError::UnsupportedAlgorithm)?;
@@ -749,30 +912,30 @@ fn parse_certificate_internal(input: &[u8]) -> Result<ParsedCertificate, Certifi
         .ok_or(CertificateError::InvalidCertificateType)?;
     let key_id = String::from_utf8(reader.read_string_bytes()?)
         .map_err(|_| CertificateError::InvalidIdentifier)?;
-    let principals = parse_principals(&reader.read_string_bytes()?)?;
+    let principals = parse_principals(reader.read_string()?)?;
     let valid_after = reader.read_uint64()?;
     let valid_before = reader.read_uint64()?;
     if valid_before <= valid_after {
         return Err(CertificateError::InvalidValidityWindow);
     }
 
-    let critical = parse_critical_options(&reader.read_string_bytes()?)?;
-    let extensions = parse_extensions(&reader.read_string_bytes()?)?;
+    let critical = parse_critical_options(reader.read_string()?)?;
+    let extensions =
+        parse_options::<MAX_EXTENSIONS>(reader.read_string()?, CertificateError::ExtensionWire)?;
     let reserved = reader.read_string()?;
     if !reserved.is_empty() {
         return Err(CertificateError::NonEmptyReserved);
     }
 
-    let signature_key_blob = reader.read_string_bytes()?;
-    let decoded_signature_key = decode_plain_public_key_blob(&signature_key_blob)?;
-    let signature_key_is_ed25519 = matches!(&decoded_signature_key.kind, PublicKeyKind::Ed25519(_));
+    let signature_key_blob = reader.read_string()?;
     let signed_len = reader.position();
-    let signature_blob = reader.read_string_bytes()?;
+    let signature_blob = reader.read_string()?;
     if !reader.is_empty() {
         return Err(CertificateError::TrailingData);
     }
-    if signature_key_is_ed25519 {
-        validate_ed25519_signature_blob(&signature_blob)?;
+    let decoded_signature_key = decode_plain_public_key_blob(signature_key_blob)?;
+    if matches!(&decoded_signature_key, PublicKeyKind::Ed25519(_)) {
+        validate_ed25519_signature_blob(signature_blob)?;
     }
 
     Ok(ParsedCertificate {
@@ -790,10 +953,11 @@ fn parse_certificate_internal(input: &[u8]) -> Result<ParsedCertificate, Certifi
             extensions,
             source_address: critical.source_address,
             force_command: critical.force_command,
-            signature_key: decoded_signature_key.blob,
+            signature_key: signature_key_blob.to_vec(),
         },
         signed_len,
         signature_blob,
+        signature_key: decoded_signature_key,
     })
 }
 
@@ -802,6 +966,7 @@ fn parse_subject_public_key(
     algorithm: CertificateAlgorithm,
 ) -> Result<SubjectPublicKey, CertificateError> {
     match algorithm {
+        #[cfg(feature = "ssh-mldsa")]
         CertificateAlgorithm::Mldsa44Ed25519 => {
             let pk = reader.read_string()?;
             let _ = parse_mldsa44_ed25519_pk(pk)?;
@@ -811,8 +976,10 @@ fn parse_subject_public_key(
             Ok(SubjectPublicKey {
                 blob: writer.into_bytes(),
                 ed25519_point: None,
+                rsa_bits: None,
             })
         }
+        #[cfg(feature = "ssh-mldsa")]
         CertificateAlgorithm::Mldsa87P384 => {
             let pkbuf = reader.read_string()?;
             let _ = parse_mldsa87_p384_pk(pkbuf)?;
@@ -822,8 +989,10 @@ fn parse_subject_public_key(
             Ok(SubjectPublicKey {
                 blob: writer.into_bytes(),
                 ed25519_point: None,
+                rsa_bits: None,
             })
         }
+        #[cfg(feature = "ssh-mldsa")]
         CertificateAlgorithm::Mldsa44
         | CertificateAlgorithm::Mldsa65
         | CertificateAlgorithm::Mldsa87 => {
@@ -839,6 +1008,7 @@ fn parse_subject_public_key(
             Ok(SubjectPublicKey {
                 blob: writer.into_bytes(),
                 ed25519_point: None,
+                rsa_bits: None,
             })
         }
         CertificateAlgorithm::Ed25519 => {
@@ -854,36 +1024,39 @@ fn parse_subject_public_key(
             Ok(SubjectPublicKey {
                 blob,
                 ed25519_point: Some(point),
+                rsa_bits: None,
             })
         }
         CertificateAlgorithm::Rsa => {
             let exponent = read_rsa_component(reader)?;
             let modulus = read_rsa_component(reader)?;
-            let (blob, _public_key) = decode_rsa_components(exponent, modulus)?;
+            let key = decode_rsa_components(exponent, modulus)?;
             Ok(SubjectPublicKey {
-                blob,
+                blob: encode_rsa_blob(&key)?,
                 ed25519_point: None,
+                rsa_bits: Some(key.n().bit_width_vartime()),
             })
         }
         CertificateAlgorithm::EcdsaP256
         | CertificateAlgorithm::EcdsaP384
         | CertificateAlgorithm::EcdsaP521 => {
-            let curve_name = reader.read_string()?.to_vec();
+            let curve_name = reader.read_string()?;
             let expected_curve = algorithm
                 .curve_name()
                 .ok_or(CertificateError::UnsupportedAlgorithm)?;
             if curve_name != expected_curve.as_bytes() {
                 return Err(CertificateError::InvalidPublicKey);
             }
-            let point = reader.read_string()?.to_vec();
-            validate_ecdsa_point(algorithm, &point)?;
+            let point = reader.read_string()?;
+            validate_ecdsa_point(algorithm, point)?;
             let mut writer = Writer::new();
             writer.write_string(algorithm.public_key_algorithm())?;
-            writer.write_string(curve_name.as_slice())?;
-            writer.write_string(point.as_slice())?;
+            writer.write_string(curve_name)?;
+            writer.write_string(point)?;
             Ok(SubjectPublicKey {
                 blob: writer.into_bytes(),
                 ed25519_point: None,
+                rsa_bits: None,
             })
         }
     }
@@ -891,25 +1064,32 @@ fn parse_subject_public_key(
 
 fn parse_principals(encoded: &[u8]) -> Result<Vec<String>, CertificateError> {
     let mut reader = Reader::new(encoded);
-    let mut principals = Vec::new();
+    let mut principals = [""; MAX_PRINCIPALS];
+    let mut count = 0;
     while !reader.is_empty() {
-        let principal = String::from_utf8(reader.read_string_bytes()?)
+        let principal = principals
+            .get_mut(count)
+            .ok_or(CertificateError::LimitExceeded)?;
+        *principal = std::str::from_utf8(reader.read_string()?)
             .map_err(|_| CertificateError::InvalidPrincipal)?;
-        principals.push(principal);
+        count += 1;
     }
-    Ok(principals)
+    Ok(principals[..count]
+        .iter()
+        .map(|name| (*name).to_owned())
+        .collect())
 }
 
 fn parse_critical_options(encoded: &[u8]) -> Result<ParsedCriticalOptions, CertificateError> {
-    let options = parse_options(encoded, true)?;
+    let options = parse_options::<MAX_OPTIONS>(encoded, CertificateError::CriticalOptionWire)?;
     let mut source_address = None;
     let mut force_command = None;
 
     for option in &options {
         if option.name == CRITICAL_OPTION_SOURCE_ADDRESS {
-            source_address = Some(parse_nested_option_value(&option.data)?);
+            source_address = Some(parse_nested_option_value(&option.data)?.to_vec());
         } else if option.name == CRITICAL_OPTION_FORCE_COMMAND {
-            force_command = Some(parse_nested_option_value(&option.data)?);
+            force_command = Some(parse_nested_option_value(&option.data)?.to_vec());
         }
     }
 
@@ -920,98 +1100,80 @@ fn parse_critical_options(encoded: &[u8]) -> Result<ParsedCriticalOptions, Certi
     })
 }
 
-fn parse_extensions(encoded: &[u8]) -> Result<Vec<CertificateOption>, CertificateError> {
-    parse_options(encoded, false)
-}
-
-fn parse_options(
+fn parse_options<const LIMIT: usize>(
     encoded: &[u8],
-    critical: bool,
+    wire_error: fn(WireError) -> CertificateError,
 ) -> Result<Vec<CertificateOption>, CertificateError> {
     let mut reader = Reader::new(encoded);
-    let mut options = Vec::new();
-    let mut previous_name: Option<String> = None;
+    let mut options = [("", &[][..]); LIMIT];
+    let mut count = 0;
+    let mut previous_name: Option<&str> = None;
 
     while !reader.is_empty() {
-        let name_bytes = reader.read_string_bytes().map_err(|error| {
-            if critical {
-                CertificateError::from(error)
-            } else {
-                CertificateError::InvalidExtension
-            }
-        })?;
-        let name =
-            String::from_utf8(name_bytes).map_err(|_| CertificateError::InvalidOptionName)?;
-        if let Some(previous) = &previous_name {
-            if name == *previous {
+        let entry = options
+            .get_mut(count)
+            .ok_or(CertificateError::LimitExceeded)?;
+        let name = std::str::from_utf8(reader.read_string().map_err(wire_error)?)
+            .map_err(|_| CertificateError::InvalidOptionName)?;
+        if name.is_empty() || name.contains('\0') {
+            return Err(CertificateError::InvalidOptionName);
+        }
+        if let Some(previous) = previous_name {
+            if name == previous {
                 return Err(CertificateError::DuplicateOption);
             }
-            if name.as_bytes() < previous.as_bytes() {
+            if name < previous {
                 return Err(CertificateError::UnsortedOptions);
             }
         }
 
-        let data = reader.read_string_bytes().map_err(|error| {
-            if critical {
-                CertificateError::from(error)
-            } else {
-                CertificateError::InvalidExtension
-            }
-        })?;
-        previous_name = Some(name.clone());
-        options.push(CertificateOption { name, data });
+        let data = reader.read_string().map_err(wire_error)?;
+        previous_name = Some(name);
+        *entry = (name, data);
+        count += 1;
     }
 
-    Ok(options)
+    Ok(options[..count]
+        .iter()
+        .map(|&(name, data)| CertificateOption {
+            name: name.to_owned(),
+            data: data.to_vec(),
+        })
+        .collect())
 }
 
-fn parse_nested_option_value(data: &[u8]) -> Result<Vec<u8>, CertificateError> {
+pub(crate) fn parse_nested_option_value(data: &[u8]) -> Result<&[u8], CertificateError> {
     let mut reader = Reader::new(data);
     let value = reader
-        .read_string_bytes()
-        .map_err(|_| CertificateError::InvalidCriticalOption)?;
+        .read_string()
+        .map_err(CertificateError::CriticalOptionWire)?;
     if !reader.is_empty() {
         return Err(CertificateError::InvalidCriticalOption);
     }
     Ok(value)
 }
 
-fn decode_plain_public_key_blob(blob: &[u8]) -> Result<DecodedPublicKey, CertificateError> {
+fn decode_plain_public_key_blob(blob: &[u8]) -> Result<PublicKeyKind, CertificateError> {
     let mut reader = Reader::new(blob);
     let algorithm = reader.read_string()?;
     if is_certificate_algorithm(algorithm) {
         return Err(CertificateError::CertificateSignatureKey);
     }
 
-    let (canonical_blob, kind) = match algorithm {
+    let kind = match algorithm {
+        #[cfg(feature = "ssh-mldsa")]
         value if value == SSH_MLDSA44_ED25519.as_bytes() => {
             let pk = reader.read_string()?;
-            if !reader.is_empty() {
-                return Err(CertificateError::TrailingData);
-            }
             let (mldsa, ed25519) = parse_mldsa44_ed25519_pk(pk)?;
-            let mut writer = Writer::new();
-            writer.write_string(SSH_MLDSA44_ED25519)?;
-            writer.write_string(pk)?;
-            (
-                writer.into_bytes(),
-                PublicKeyKind::Mldsa44Ed25519 { mldsa, ed25519 },
-            )
+            PublicKeyKind::Mldsa44Ed25519 { mldsa, ed25519 }
         }
+        #[cfg(feature = "ssh-mldsa")]
         value if value == SSH_MLDSA87_P384.as_bytes() => {
             let pkbuf = reader.read_string()?;
-            if !reader.is_empty() {
-                return Err(CertificateError::TrailingData);
-            }
             let (mldsa, p384) = parse_mldsa87_p384_pk(pkbuf)?;
-            let mut writer = Writer::new();
-            writer.write_string(SSH_MLDSA87_P384)?;
-            writer.write_string(pkbuf)?;
-            (
-                writer.into_bytes(),
-                PublicKeyKind::Mldsa87P384 { mldsa, p384 },
-            )
+            PublicKeyKind::Mldsa87P384 { mldsa, p384 }
         }
+        #[cfg(feature = "ssh-mldsa")]
         b"ssh-mldsa-44" | b"ssh-mldsa-65" | b"ssh-mldsa-87" => {
             let name = match algorithm {
                 b"ssh-mldsa-44" => "ssh-mldsa-44",
@@ -1023,64 +1185,53 @@ fn decode_plain_public_key_blob(blob: &[u8]) -> Result<DecodedPublicKey, Certifi
             if raw.len() != key_len {
                 return Err(CertificateError::InvalidFieldLength);
             }
-            if !reader.is_empty() {
-                return Err(CertificateError::TrailingData);
-            }
-            (blob.to_vec(), PublicKeyKind::Mldsa(name, raw.to_vec()))
+            PublicKeyKind::Mldsa(name, raw.to_vec())
         }
-        value if value == SSH_ED25519.as_bytes() => decode_ed25519_public_key(blob)?,
-        value if value == SSH_RSA.as_bytes() => decode_rsa_public_key(blob)?,
+        value if value == SSH_ED25519.as_bytes() => {
+            let point = reader
+                .read_string()?
+                .try_into()
+                .map_err(|_| CertificateError::InvalidFieldLength)?;
+            PublicKeyKind::Ed25519(ed25519_verifying_key(point)?)
+        }
+        value if value == SSH_RSA.as_bytes() => {
+            let exponent = read_rsa_component(&mut reader)?;
+            let modulus = read_rsa_component(&mut reader)?;
+            PublicKeyKind::Rsa(decode_rsa_components(exponent, modulus)?)
+        }
         value if value == SSH_ECDSA_SHA2_NISTP256.as_bytes() => {
-            decode_ecdsa_public_key(blob, CertificateAlgorithm::EcdsaP256)?
+            decode_ecdsa_public_key(&mut reader, CertificateAlgorithm::EcdsaP256)?
         }
         value if value == SSH_ECDSA_SHA2_NISTP384.as_bytes() => {
-            decode_ecdsa_public_key(blob, CertificateAlgorithm::EcdsaP384)?
+            decode_ecdsa_public_key(&mut reader, CertificateAlgorithm::EcdsaP384)?
         }
         value if value == SSH_ECDSA_SHA2_NISTP521.as_bytes() => {
-            decode_ecdsa_public_key(blob, CertificateAlgorithm::EcdsaP521)?
+            decode_ecdsa_public_key(&mut reader, CertificateAlgorithm::EcdsaP521)?
         }
         _ => return Err(CertificateError::UnsupportedAlgorithm),
     };
 
-    if canonical_blob.as_slice() != blob {
+    if !reader.is_empty() {
         return Err(CertificateError::TrailingData);
     }
-    Ok(DecodedPublicKey {
-        blob: canonical_blob,
-        kind,
-    })
-}
-
-fn decode_ca_public_key(blob: &[u8]) -> Result<DecodedPublicKey, CertificateError> {
-    if blob.len() == ED25519_PUBLIC_KEY_LENGTH {
-        let point: [u8; ED25519_PUBLIC_KEY_LENGTH] = blob
-            .try_into()
-            .map_err(|_| CertificateError::InvalidCaPublicKey)?;
-        let public_key =
-            ed25519_verifying_key(&point).map_err(|_error| CertificateError::InvalidCaPublicKey)?;
-        let canonical_blob =
-            encode_ed25519_blob(&point).map_err(|_error| CertificateError::InvalidCaPublicKey)?;
-        return Ok(DecodedPublicKey {
-            blob: canonical_blob,
-            kind: PublicKeyKind::Ed25519(public_key),
-        });
-    }
-
-    decode_plain_public_key_blob(blob).map_err(|_error| CertificateError::InvalidCaPublicKey)
+    Ok(kind)
 }
 
 fn verify_public_key_signature(
-    public_key: &DecodedPublicKey,
+    public_key: &PublicKeyKind,
     signature_blob: &[u8],
     signed_bytes: &[u8],
 ) -> Result<(), CertificateError> {
-    match &public_key.kind {
+    match public_key {
+        #[cfg(feature = "ssh-mldsa")]
         PublicKeyKind::Mldsa44Ed25519 { mldsa, ed25519 } => {
             verify_mldsa44_ed25519(mldsa, ed25519, signature_blob, signed_bytes)
         }
+        #[cfg(feature = "ssh-mldsa")]
         PublicKeyKind::Mldsa87P384 { mldsa, p384 } => {
             verify_mldsa87_p384(mldsa, p384, signature_blob, signed_bytes)
         }
+        #[cfg(feature = "ssh-mldsa")]
         PublicKeyKind::Mldsa(name, raw) => verify_mldsa(name, raw, signature_blob, signed_bytes),
         PublicKeyKind::Ed25519(key) => verify_ed25519(key, signature_blob, signed_bytes),
         PublicKeyKind::Rsa(key) => verify_rsa(key, signature_blob, signed_bytes),
@@ -1107,6 +1258,7 @@ fn validate_ed25519_signature_blob(blob: &[u8]) -> Result<(), CertificateError> 
 }
 
 // Public/signature sizes: draft-sfluhrer-ssh-mldsa-08 §§3, 4.
+#[cfg(feature = "ssh-mldsa")]
 fn mldsa_lengths(name: &str) -> Option<(usize, usize)> {
     match name {
         "ssh-mldsa-44" => Some((1312, 2420)),
@@ -1117,6 +1269,7 @@ fn mldsa_lengths(name: &str) -> Option<(usize, usize)> {
 }
 
 // Pure ML-DSA, empty context, over the unwrapped certificate prefix.
+#[cfg(feature = "ssh-mldsa")]
 fn verify_mldsa(
     name: &str,
     key: &[u8],
@@ -1143,6 +1296,7 @@ fn verify_mldsa(
     }
 }
 
+#[cfg(feature = "ssh-mldsa")]
 fn verify_mldsa_raw<P: ml_dsa::MlDsaParams>(
     key: &[u8],
     signature: &[u8],
@@ -1158,14 +1312,22 @@ fn verify_mldsa_raw<P: ml_dsa::MlDsaParams>(
         .map_err(|_| CertificateError::InvalidSignature)
 }
 
+#[cfg(feature = "ssh-mldsa")]
 const COMPOSITE_PREFIX: &[u8] = b"CompositeAlgorithmSignatures2025";
+#[cfg(feature = "ssh-mldsa")]
 const COMPOSITE_LABEL_MLDSA44_ED25519: &[u8] = b"COMPSIG-MLDSA44-Ed25519-SHA512";
+#[cfg(feature = "ssh-mldsa")]
 const COMPOSITE_LABEL_MLDSA87_P384: &[u8] = b"COMPSIG-MLDSA87-ECDSA-P384-SHA512";
+#[cfg(feature = "ssh-mldsa")]
 const MLDSA44_PK_LEN: usize = 1312;
+#[cfg(feature = "ssh-mldsa")]
 const MLDSA44_SIG_LEN: usize = 2420;
+#[cfg(feature = "ssh-mldsa")]
 const MLDSA87_PK_LEN: usize = 2592;
+#[cfg(feature = "ssh-mldsa")]
 const MLDSA87_SIG_LEN: usize = 4627;
 
+#[cfg(feature = "ssh-mldsa")]
 fn composite_message_representative(label: &[u8], message: &[u8]) -> Vec<u8> {
     let hash = sha2::Sha512::digest(message);
     let mut out = Vec::with_capacity(COMPOSITE_PREFIX.len() + label.len() + 1 + hash.len());
@@ -1176,16 +1338,22 @@ fn composite_message_representative(label: &[u8], message: &[u8]) -> Vec<u8> {
     out
 }
 
+#[cfg(feature = "ssh-mldsa")]
 fn parse_mldsa44_ed25519_pk(
     pk: &[u8],
-) -> Result<(Vec<u8>, ed25519_dalek::VerifyingKey), CertificateError> {
+) -> Result<
+    (
+        Box<ml_dsa::VerifyingKey<ml_dsa::MlDsa44>>,
+        ed25519_dalek::VerifyingKey,
+    ),
+    CertificateError,
+> {
     if pk.len() != MLDSA44_PK_LEN + ED25519_PUBLIC_KEY_LENGTH {
         return Err(CertificateError::InvalidFieldLength);
     }
-    let mldsa = pk[..MLDSA44_PK_LEN].to_vec();
-    let encoded = ml_dsa::EncodedVerifyingKey::<ml_dsa::MlDsa44>::try_from(mldsa.as_slice())
+    let encoded = ml_dsa::EncodedVerifyingKey::<ml_dsa::MlDsa44>::try_from(&pk[..MLDSA44_PK_LEN])
         .map_err(|_| CertificateError::InvalidPublicKey)?;
-    let _ = ml_dsa::VerifyingKey::<ml_dsa::MlDsa44>::decode(&encoded);
+    let mldsa = Box::new(ml_dsa::VerifyingKey::<ml_dsa::MlDsa44>::decode(&encoded));
     let ed_point: [u8; ED25519_PUBLIC_KEY_LENGTH] = pk[MLDSA44_PK_LEN..]
         .try_into()
         .map_err(|_| CertificateError::InvalidFieldLength)?;
@@ -1193,29 +1361,37 @@ fn parse_mldsa44_ed25519_pk(
     Ok((mldsa, ed25519))
 }
 
+#[cfg(feature = "ssh-mldsa")]
 fn parse_mldsa87_p384_pk(
     pkbuf: &[u8],
-) -> Result<(Vec<u8>, p384::ecdsa::VerifyingKey), CertificateError> {
+) -> Result<
+    (
+        Box<ml_dsa::VerifyingKey<ml_dsa::MlDsa87>>,
+        p384::ecdsa::VerifyingKey,
+    ),
+    CertificateError,
+> {
     if pkbuf.len() < MLDSA87_PK_LEN {
         return Err(CertificateError::InvalidFieldLength);
     }
-    let mldsa = pkbuf[..MLDSA87_PK_LEN].to_vec();
-    let encoded = ml_dsa::EncodedVerifyingKey::<ml_dsa::MlDsa87>::try_from(mldsa.as_slice())
-        .map_err(|_| CertificateError::InvalidPublicKey)?;
-    let _ = ml_dsa::VerifyingKey::<ml_dsa::MlDsa87>::decode(&encoded);
+    let encoded =
+        ml_dsa::EncodedVerifyingKey::<ml_dsa::MlDsa87>::try_from(&pkbuf[..MLDSA87_PK_LEN])
+            .map_err(|_| CertificateError::InvalidPublicKey)?;
+    let mldsa = Box::new(ml_dsa::VerifyingKey::<ml_dsa::MlDsa87>::decode(&encoded));
     let mut reader = Reader::new(&pkbuf[MLDSA87_PK_LEN..]);
     let point = reader.read_string()?;
     if !reader.is_empty() {
         return Err(CertificateError::TrailingData);
     }
-    validate_ecdsa_point(CertificateAlgorithm::EcdsaP384, point)?;
+    validate_ecdsa_point_encoding(CertificateAlgorithm::EcdsaP384, point)?;
     let p384 = p384::ecdsa::VerifyingKey::from_sec1_bytes(point)
         .map_err(|_| CertificateError::InvalidPublicKey)?;
     Ok((mldsa, p384))
 }
 
+#[cfg(feature = "ssh-mldsa")]
 fn verify_mldsa44_ed25519(
-    mldsa_key_bytes: &[u8],
+    mldsa_vk: &ml_dsa::VerifyingKey<ml_dsa::MlDsa44>,
     ed25519_key: &ed25519_dalek::VerifyingKey,
     signature_blob: &[u8],
     signed_bytes: &[u8],
@@ -1233,9 +1409,6 @@ fn verify_mldsa44_ed25519(
     }
 
     let m_prime = composite_message_representative(COMPOSITE_LABEL_MLDSA44_ED25519, signed_bytes);
-    let encoded = ml_dsa::EncodedVerifyingKey::<ml_dsa::MlDsa44>::try_from(mldsa_key_bytes)
-        .map_err(|_| CertificateError::InvalidPublicKey)?;
-    let mldsa_vk = ml_dsa::VerifyingKey::<ml_dsa::MlDsa44>::decode(&encoded);
     let mldsa_sig =
         ml_dsa::Signature::<ml_dsa::MlDsa44>::try_from(&composite_sig[..MLDSA44_SIG_LEN])
             .map_err(|_| CertificateError::InvalidSignature)?;
@@ -1253,8 +1426,9 @@ fn verify_mldsa44_ed25519(
         .map_err(|_| CertificateError::InvalidSignature)
 }
 
+#[cfg(feature = "ssh-mldsa")]
 fn verify_mldsa87_p384(
-    mldsa_key_bytes: &[u8],
+    mldsa_vk: &ml_dsa::VerifyingKey<ml_dsa::MlDsa87>,
     p384_key: &p384::ecdsa::VerifyingKey,
     signature_blob: &[u8],
     signed_bytes: &[u8],
@@ -1278,9 +1452,6 @@ fn verify_mldsa87_p384(
     }
 
     let m_prime = composite_message_representative(COMPOSITE_LABEL_MLDSA87_P384, signed_bytes);
-    let encoded = ml_dsa::EncodedVerifyingKey::<ml_dsa::MlDsa87>::try_from(mldsa_key_bytes)
-        .map_err(|_| CertificateError::InvalidPublicKey)?;
-    let mldsa_vk = ml_dsa::VerifyingKey::<ml_dsa::MlDsa87>::decode(&encoded);
     let mldsa_sig =
         ml_dsa::Signature::<ml_dsa::MlDsa87>::try_from(&composite_sig[..MLDSA87_SIG_LEN])
             .map_err(|_| CertificateError::InvalidSignature)?;
@@ -1309,7 +1480,7 @@ fn ed25519_verifying_key(
 ) -> Result<ed25519_dalek::VerifyingKey, CertificateError> {
     let key = ed25519_dalek::VerifyingKey::from_bytes(point)
         .map_err(|_| CertificateError::InvalidPublicKey)?;
-    if key.is_weak() {
+    if key.is_weak() || key.to_edwards().compress().to_bytes() != *point {
         return Err(CertificateError::InvalidPublicKey);
     }
     Ok(key)
@@ -1324,38 +1495,19 @@ fn encode_ed25519_blob(
     Ok(writer.into_bytes())
 }
 
-fn decode_ed25519_public_key(blob: &[u8]) -> Result<(Vec<u8>, PublicKeyKind), CertificateError> {
-    let mut reader = Reader::new(blob);
-    let algorithm = reader.read_string()?;
-    if algorithm != SSH_ED25519.as_bytes() {
-        return Err(CertificateError::UnsupportedAlgorithm);
-    }
-    let point = reader.read_string()?;
-    if point.len() != ED25519_PUBLIC_KEY_LENGTH {
-        return Err(CertificateError::InvalidFieldLength);
-    }
-    if !reader.is_empty() {
-        return Err(CertificateError::TrailingData);
-    }
-    let point: [u8; ED25519_PUBLIC_KEY_LENGTH] = point
-        .try_into()
-        .map_err(|_| CertificateError::InvalidFieldLength)?;
-    let key = ed25519_verifying_key(&point)?;
-    let canonical_blob = encode_ed25519_blob(&point)?;
-    Ok((canonical_blob, PublicKeyKind::Ed25519(key)))
-}
-
 fn decode_rsa_components(
     exponent: &[u8],
     modulus: &[u8],
-) -> Result<(Vec<u8>, rsa::PublicKey), CertificateError> {
-    let key = rsa::PublicKey::new_with_size_limits(
+) -> Result<rsa::PublicKey, CertificateError> {
+    if exponent.len() > 5 {
+        return Err(CertificateError::InvalidPublicKey);
+    }
+    rsa::PublicKey::new_with_size_limits(
         rsa_uint_from_be(modulus)?,
         rsa_uint_from_be(exponent)?,
         1024..=16_384,
     )
-    .map_err(|_| CertificateError::InvalidPublicKey)?;
-    Ok((encode_rsa_blob(&key)?, key))
+    .map_err(|_| CertificateError::InvalidPublicKey)
 }
 
 fn read_rsa_component<'a>(reader: &mut Reader<'a>) -> Result<&'a [u8], CertificateError> {
@@ -1368,22 +1520,7 @@ fn read_rsa_component<'a>(reader: &mut Reader<'a>) -> Result<&'a [u8], Certifica
 }
 
 fn rsa_uint_from_be(bytes: &[u8]) -> Result<rsa::BoxedUint, CertificateError> {
-    crate::ssh_keypair::rsa_uint_from_be(bytes).ok_or(CertificateError::InvalidPublicKey)
-}
-
-fn decode_rsa_public_key(blob: &[u8]) -> Result<(Vec<u8>, PublicKeyKind), CertificateError> {
-    let mut reader = Reader::new(blob);
-    let algorithm = reader.read_string()?;
-    if algorithm != SSH_RSA.as_bytes() {
-        return Err(CertificateError::UnsupportedAlgorithm);
-    }
-    let exponent = read_rsa_component(&mut reader)?;
-    let modulus = read_rsa_component(&mut reader)?;
-    if !reader.is_empty() {
-        return Err(CertificateError::TrailingData);
-    }
-    let (canonical_blob, key) = decode_rsa_components(exponent, modulus)?;
-    Ok((canonical_blob, PublicKeyKind::Rsa(key)))
+    crate::rsa_components::uint_from_be(bytes).ok_or(CertificateError::InvalidPublicKey)
 }
 
 fn encode_rsa_blob(key: &rsa::PublicKey) -> Result<Vec<u8>, CertificateError> {
@@ -1394,7 +1531,7 @@ fn encode_rsa_blob(key: &rsa::PublicKey) -> Result<Vec<u8>, CertificateError> {
     Ok(writer.into_bytes())
 }
 
-fn validate_ecdsa_point(
+fn validate_ecdsa_point_encoding(
     algorithm: CertificateAlgorithm,
     point: &[u8],
 ) -> Result<(), CertificateError> {
@@ -1412,6 +1549,14 @@ fn validate_ecdsa_point(
     if point.first() != Some(&ECDSA_UNCOMPRESSED_POINT_TAG) {
         return Err(CertificateError::InvalidPublicKey);
     }
+    Ok(())
+}
+
+fn validate_ecdsa_point(
+    algorithm: CertificateAlgorithm,
+    point: &[u8],
+) -> Result<(), CertificateError> {
+    validate_ecdsa_point_encoding(algorithm, point)?;
     let valid = match algorithm {
         CertificateAlgorithm::EcdsaP256 => {
             p256::ecdsa::VerifyingKey::from_sec1_bytes(point).is_ok()
@@ -1432,14 +1577,9 @@ fn validate_ecdsa_point(
 }
 
 fn decode_ecdsa_public_key(
-    blob: &[u8],
+    reader: &mut Reader<'_>,
     algorithm: CertificateAlgorithm,
-) -> Result<(Vec<u8>, PublicKeyKind), CertificateError> {
-    let mut reader = Reader::new(blob);
-    let key_algorithm = reader.read_string()?;
-    if key_algorithm != algorithm.public_key_algorithm().as_bytes() {
-        return Err(CertificateError::UnsupportedAlgorithm);
-    }
+) -> Result<PublicKeyKind, CertificateError> {
     let curve_name = reader.read_string()?;
     let expected_curve = algorithm
         .curve_name()
@@ -1447,34 +1587,25 @@ fn decode_ecdsa_public_key(
     if curve_name != expected_curve.as_bytes() {
         return Err(CertificateError::UnsupportedAlgorithm);
     }
-    let point = reader.read_string()?.to_vec();
-    if !reader.is_empty() {
-        return Err(CertificateError::TrailingData);
-    }
-    validate_ecdsa_point(algorithm, &point)?;
-    let mut writer = Writer::new();
-    writer.write_string(algorithm.public_key_algorithm())?;
-    writer.write_string(expected_curve)?;
-    writer.write_string(point.as_slice())?;
-    let canonical_blob = writer.into_bytes();
-    let kind = match algorithm {
+    let point = reader.read_string()?;
+    validate_ecdsa_point_encoding(algorithm, point)?;
+    Ok(match algorithm {
         CertificateAlgorithm::EcdsaP256 => PublicKeyKind::EcdsaP256(
-            p256::ecdsa::VerifyingKey::from_sec1_bytes(&point)
+            p256::ecdsa::VerifyingKey::from_sec1_bytes(point)
                 .map_err(|_| CertificateError::InvalidPublicKey)?,
         ),
         CertificateAlgorithm::EcdsaP384 => PublicKeyKind::EcdsaP384(
-            p384::ecdsa::VerifyingKey::from_sec1_bytes(&point)
+            p384::ecdsa::VerifyingKey::from_sec1_bytes(point)
                 .map_err(|_| CertificateError::InvalidPublicKey)?,
         ),
         CertificateAlgorithm::EcdsaP521 => PublicKeyKind::EcdsaP521(
-            p521::ecdsa::VerifyingKey::from_sec1_bytes(&point)
+            p521::ecdsa::VerifyingKey::from_sec1_bytes(point)
                 .map_err(|_| CertificateError::InvalidPublicKey)?,
         ),
         _ => {
             return Err(CertificateError::UnsupportedAlgorithm);
         }
-    };
-    Ok((canonical_blob, kind))
+    })
 }
 
 fn verify_ed25519(
@@ -1495,7 +1626,7 @@ fn verify_ed25519(
         .map_err(|_| CertificateError::InvalidSignature)
 }
 
-pub(crate) fn verify_rsa(
+fn verify_rsa(
     key: &rsa::PublicKey,
     signature_blob: &[u8],
     signed_bytes: &[u8],
@@ -1578,9 +1709,6 @@ fn decode_ecdsa_scalars<const N: usize>(
     blob: &[u8],
     expected_algorithm: &str,
 ) -> Result<([u8; N], [u8; N]), CertificateError> {
-    if blob.len() == N * 2 {
-        return Err(CertificateError::InvalidFieldLength);
-    }
     let mut reader = Reader::new(blob);
     let algorithm = reader.read_string()?;
     if algorithm != expected_algorithm.as_bytes() {
@@ -1624,40 +1752,188 @@ fn read_positive_scalar<const N: usize>(
 
 fn verify_policy(
     certificate: &Certificate,
-    expected_type: CertificateType,
-    expected_principal: &str,
-    now: u64,
-    allowed_critical_options: &[&str],
+    policy: &VerificationPolicy<'_>,
 ) -> Result<(), CertificateError> {
     for option in &certificate.critical_options {
-        if !allowed_critical_options
-            .iter()
-            .any(|allowed| *allowed == option.name)
-        {
+        if !policy.allowed_critical_options.contains(&option.name()) {
             return Err(CertificateError::CriticalOptionNotAllowed);
         }
     }
+    validate_critical_values(
+        certificate.source_address(),
+        certificate.force_command(),
+        policy.client_ip,
+    )?;
 
-    if certificate.role != expected_type {
+    if certificate.role != policy.expected_type {
         return Err(CertificateError::TypeMismatch);
     }
-    if now < certificate.valid_after {
+    if policy.now < certificate.valid_after {
         return Err(CertificateError::NotYetValid);
     }
-    if now >= certificate.valid_before {
+    if policy.now >= certificate.valid_before {
         return Err(CertificateError::Expired);
     }
     if !certificate
         .principals
         .iter()
-        .any(|principal| principal == expected_principal)
+        .any(|principal| principal == policy.expected_principal)
     {
         return Err(CertificateError::PrincipalMismatch);
     }
     Ok(())
 }
 
+pub(crate) fn validate_critical_values(
+    source_address: Option<&[u8]>,
+    force_command: Option<&[u8]>,
+    client_ip: Option<IpAddr>,
+) -> Result<(), CertificateError> {
+    if let Some(value) = source_address {
+        let mut matches = client_ip.is_none();
+        let ranges =
+            std::str::from_utf8(value).map_err(|_| CertificateError::InvalidCriticalOption)?;
+        for range in ranges.split(',') {
+            let (network, prefix) = range
+                .split_once('/')
+                .ok_or(CertificateError::InvalidCriticalOption)?;
+            if prefix.is_empty() || !prefix.bytes().all(|byte| byte.is_ascii_digit()) {
+                return Err(CertificateError::InvalidCriticalOption);
+            }
+            let prefix: u32 = prefix
+                .parse()
+                .map_err(|_| CertificateError::InvalidCriticalOption)?;
+            let network: IpAddr = network
+                .parse()
+                .map_err(|_| CertificateError::InvalidCriticalOption)?;
+            matches |= match (network, client_ip) {
+                (IpAddr::V4(network), client) if prefix <= 32 => {
+                    matches!(client, Some(IpAddr::V4(ip)) if prefix == 0 || (u32::from(network) ^ u32::from(ip)) >> (32 - prefix) == 0)
+                }
+                (IpAddr::V6(network), client) if prefix <= 128 => {
+                    matches!(client, Some(IpAddr::V6(ip)) if prefix == 0 || (u128::from(network) ^ u128::from(ip)) >> (128 - prefix) == 0)
+                }
+                _ => return Err(CertificateError::InvalidCriticalOption),
+            };
+        }
+        if !matches {
+            return Err(CertificateError::SourceAddressMismatch);
+        }
+    }
+    if let Some(value) = force_command
+        && (value.is_empty() || value.contains(&0) || std::str::from_utf8(value).is_err())
+    {
+        return Err(CertificateError::InvalidCriticalOption);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
+mod policy_tests {
+    use super::{
+        CertificateError, MAX_EXTENSIONS, MAX_OPTIONS, MAX_PRINCIPALS, SSH_ECDSA_SHA2_NISTP256,
+        SSH_MLDSA44_CERT_V01, SSH_MLDSA44_ED25519_CERT, SUPPORTED_CERTIFICATE_ALGORITHMS,
+        WireError, Writer, decode_ecdsa_scalars, parse_critical_options, parse_options,
+        parse_principals, validate_critical_values,
+    };
+    use std::error::Error as _;
+
+    #[test]
+    fn short_canonical_ecdsa_mpints_can_have_the_same_total_length_as_raw_scalars() {
+        let mut inner = Writer::new();
+        inner.write_positive_mpint(&[1; 14]).unwrap();
+        inner.write_positive_mpint(&[2; 15]).unwrap();
+        let mut outer = Writer::new();
+        outer.write_string(SSH_ECDSA_SHA2_NISTP256).unwrap();
+        outer.write_string(inner.into_bytes()).unwrap();
+        let wrapped = outer.into_bytes();
+        assert_eq!(wrapped.len(), 64);
+        let (r, s) = decode_ecdsa_scalars::<32>(&wrapped, SSH_ECDSA_SHA2_NISTP256).unwrap();
+        assert_eq!(&r[18..], &[1; 14]);
+        assert_eq!(&s[17..], &[2; 15]);
+        assert!(p256::ecdsa::Signature::from_scalars(r, s).is_ok());
+    }
+
+    #[test]
+    fn advertised_pq_algorithms_follow_the_feature() {
+        for algorithm in [SSH_MLDSA44_CERT_V01, SSH_MLDSA44_ED25519_CERT] {
+            assert_eq!(
+                SUPPORTED_CERTIFICATE_ALGORITHMS.contains(&algorithm),
+                cfg!(feature = "ssh-mldsa")
+            );
+        }
+    }
+
+    #[test]
+    fn semantic_checks_reject_bad_values_even_when_a_cidr_already_matches() {
+        let ip = Some("192.0.2.1".parse().unwrap());
+        for ranges in [
+            &b""[..],
+            b"192.0.2.0",
+            b"192.0.2.0/33",
+            b"2001:db8::/129",
+            b"192.0.2.0/24,",
+            b"192.0.2.0/24,2001:db8::/+32",
+        ] {
+            assert_eq!(
+                validate_critical_values(Some(ranges), None, ip),
+                Err(CertificateError::InvalidCriticalOption)
+            );
+        }
+        for command in [&b""[..], b"echo\0bad", b"\xfe"] {
+            assert_eq!(
+                validate_critical_values(None, Some(command), None),
+                Err(CertificateError::InvalidCriticalOption)
+            );
+        }
+        assert!(
+            validate_critical_values(Some(b"0.0.0.0/0,::/0"), Some(b"/usr/bin/true"), ip).is_ok()
+        );
+    }
+
+    #[test]
+    fn list_count_and_nested_wire_errors_remain_distinct() {
+        let principals = [0, 0, 0, 1, b'a'].repeat(MAX_PRINCIPALS + 1);
+        assert_eq!(
+            parse_principals(&principals),
+            Err(CertificateError::LimitExceeded)
+        );
+        let mut writer = Writer::new();
+        for index in 0..=MAX_OPTIONS.max(MAX_EXTENSIONS) {
+            writer.write_string(format!("option-{index:04}")).unwrap();
+            writer.write_string([]).unwrap();
+        }
+        let entries = writer.into_bytes();
+        assert_eq!(
+            parse_critical_options(&entries).err(),
+            Some(CertificateError::LimitExceeded)
+        );
+        assert_eq!(
+            parse_options::<MAX_EXTENSIONS>(&entries, CertificateError::ExtensionWire),
+            Err(CertificateError::LimitExceeded)
+        );
+
+        let mut writer = Writer::new();
+        writer.write_string("source-address").unwrap();
+        writer.write_string([0, 0, 0, 1]).unwrap();
+        let critical = parse_critical_options(&writer.into_bytes()).err().unwrap();
+        assert_eq!(
+            critical,
+            CertificateError::CriticalOptionWire(WireError::Truncated)
+        );
+        assert!(critical.source().unwrap().is::<WireError>());
+        let extension =
+            parse_options::<MAX_EXTENSIONS>(&[0, 0, 0, 1], CertificateError::ExtensionWire)
+                .unwrap_err();
+        assert_eq!(
+            extension,
+            CertificateError::ExtensionWire(WireError::Truncated)
+        );
+        assert!(extension.source().unwrap().is::<WireError>());
+    }
+}
+
+#[cfg(all(test, feature = "ssh-mldsa"))]
 mod composite_pqc_tests {
     use super::*;
     use ed25519_dalek::{Signer as _, SigningKey};

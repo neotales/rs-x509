@@ -11,18 +11,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Added bounded PEM bundles, zeroizing PEM output, and caller-buffer and explicit-budget OpenSSH bcrypt derivation.
 - Added DER-first certificate and chain inspection, explicit certificate signature checks, and external PKCS#10 parsing with proof-of-possession verification.
+- Added the counted RFC 6187 chain and OCSP wire codec and CA-pinned OpenSSH `VerificationPolicy`.
 
 ### Changed
 
 - OpenSSH bcrypt derivation now returns `Zeroizing<Vec<u8>>` and defaults to a 4,096-round limit. Use `derive_key_with_max_rounds` for trusted offline data that needs a higher budget.
 - PEM accepts LF and CRLF with ASCII whitespace only. Invalid requested labels and mismatched input labels are distinct errors.
 - **Breaking:** Generate or import a `PrivateKey` independently of the builders. Use `RequestBuilder::sign` for CSRs, `CertificateBuilder::self_sign` for self-signing, and a reusable `Issuer` for approved issuance. Use `as_der` and `to_pem` in place of public certificate and CSR fields.
+- **Breaking:** Defaults are `pki` and `pem`. Enable the SSH capabilities you use, or `ssh-compat` for all SSH modules.
+- **Breaking:** The former `ssh::{to_ssh_wire, from_ssh_wire, to_authorized_key, from_authorized_key}` are now explicitly `*_legacy_*` APIs for the original nonstandard two-string format. Use the `*_rfc6187_*` APIs for counted chains.
+- **Breaking:** OpenSSH embedded-key-only parsing and identity extraction are explicitly named untrusted operations. For CA-authenticated extraction, pass a `VerifiedCertificate` to `verified_openssh_certificate_to_x509_identity`.
+- **Breaking:** `ssh_keypair_to_x509` now returns shared certificate and key types with explicit exports, and no longer depends on `rcgen` or `ring`.
 
 ### Security
 
 - Unified structural DER checks across PEM and X.509 conversion, compare builder extension OIDs by canonical identity, and reject noncanonical SSH `mpint` encodings.
 - Bound PEM input before allocating, avoid growing private PEM buffers, and explicitly enable zeroization for the Blowfish key schedule and SHA-2 state.
 - Require critical CA Basic Constraints and certificate-signing Key Usage for issuers, enforce validity and path-length limits, and sign RSA artifacts with fallible, blinded operations without cloning private keys.
+- Bound SSH certificate, key and list inputs before allocating or deriving keys. Require balanced RSA imports with consistent CRT fields, default to a 2048-bit RSA floor for CA-pinned verification, and validate allowed source-address and force-command options.
 
 ## [0.0.0-alpha.7] - 2026-12-10
 
@@ -68,7 +74,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Initial standalone prerelease of `neotales-x509`.
 - Added X.509 object identifier constants (`ED25519_OID`, `ED25519_ALGORITHM_IDENTIFIER`, `oids`).
-- Added RFC 6187 DER certificate <-> SSH wire/authorized-key conversions (`ssh`).
+- Added legacy two-string DER certificate ↔ SSH wire/authorized-key conversions (`ssh`).
 - Added OpenSSH v01 certificate parsing, serialization, signature verification, and X.509 identity conversion (`openssh_cert`, `ssh_cert`), supporting Ed25519, ECDSA (P-256, P-384, P-521), RSA, and ML-DSA.
 - Added OpenSSH private/public keypair to self-signed X.509 certificate and PKCS#8 conversion (`ssh_keypair_to_x509`), including `openssh_bcrypt` decryption.
 - Added single-block PEM encoding and decoding (`pem`).

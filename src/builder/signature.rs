@@ -1,8 +1,9 @@
 use super::{BuilderError, wire};
 use crate::der::{
     DerTlv, ED25519_OID, SHA256_OID, SHA384_OID, SHA512_OID, has_tag, parse_algorithm_identifier,
-    write_constructed, write_integer_unsigned, write_oid, write_sequence, write_tlv,
 };
+#[cfg(feature = "pki")]
+use crate::der::{write_constructed, write_integer_unsigned, write_oid, write_sequence, write_tlv};
 use sha2::{Digest, Sha256, Sha384, Sha512};
 
 const ECDSA_256: &[u8] = b"\x2a\x86\x48\xce\x3d\x04\x03\x02";
@@ -74,6 +75,7 @@ impl SignatureScheme {
         }
     }
 
+    #[cfg(feature = "pki")]
     const fn oid(self) -> &'static [u8] {
         match self {
             Self::Ed25519 => ED25519_OID,
@@ -87,6 +89,7 @@ impl SignatureScheme {
         }
     }
 
+    #[cfg(feature = "pki")]
     pub(super) fn algorithm_der(self) -> Vec<u8> {
         let mut der = Vec::with_capacity(80);
         write_sequence(&mut der, |out| {
@@ -180,6 +183,7 @@ impl Hash {
         }
     }
 
+    #[cfg(feature = "pki")]
     fn write_identifier(self, out: &mut Vec<u8>) {
         write_sequence(out, |out| {
             write_oid(

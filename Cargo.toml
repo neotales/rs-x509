@@ -11,26 +11,42 @@ readme = "README.md"
 keywords = ["x509", "certificate", "ssh", "pkcs8", "ed25519"]
 categories = ["cryptography", "network-programming"]
 
-[dependencies]
-aes = { version = "0.9.4", features = ["zeroize"] }
-base64 = "0.23"
-blowfish = { version = "0.10.0", features = ["bcrypt", "zeroize"] }
-ctr = { version = "0.10.1", features = ["zeroize"] }
-ed25519-dalek = { version = "3.0.0", features = ["alloc", "pkcs8"] }
-getrandom = { version = "0.4", features = ["sys_rng"] }
-ml-dsa = { version = "=0.1.2", default-features = false, features = ["alloc", "zeroize"] }
-p256 = { version = "0.14.0", features = ["arithmetic", "ecdsa", "pkcs8"] }
-p384 = { version = "0.14.0", features = ["pkcs8"] }
-p521 = { version = "0.14.1", features = ["pkcs8"] }
-rcgen = { version = "0.14.12", features = ["zeroize", "x509-parser"] }
-rsa = { version = "0.10.0", features = ["pkcs1v15"] }
-sha2 = { version = "0.11", features = ["zeroize"] }
-subtle = "2.6.1"
-time = { version = "0.3", features = ["parsing", "formatting", "macros"] }
-x509-parser = "0.18.1"
-zeroize = { version = "1.9.2", features = ["derive"] }
+[features]
+default = ["pki", "pem"]
+pem = ["dep:base64", "dep:zeroize"]
+inspect = ["dep:time", "dep:ed25519-dalek", "dep:p256", "dep:p384", "dep:p521", "dep:rsa", "dep:sha2"]
+pki = [
+    "inspect", "dep:getrandom", "dep:subtle", "dep:zeroize", "zeroize/derive",
+    "dep:pkcs1", "ed25519-dalek/pkcs8", "p256/pkcs8", "p384/pkcs8", "p521/pkcs8",
+]
+openssh-bcrypt = ["dep:blowfish", "dep:sha2", "dep:zeroize"]
+openssh-cert = ["dep:ed25519-dalek", "dep:p256", "dep:p384", "dep:p521", "dep:rsa", "dep:sha2", "dep:subtle", "dep:zeroize", "dep:getrandom"]
+ssh-mldsa = ["openssh-cert", "dep:ml-dsa"]
+ssh-x509 = ["dep:base64"]
+ssh-keypair = ["pki", "pem", "openssh-bcrypt", "dep:aes", "dep:ctr", "dep:base64"]
+ssh-compat = ["openssh-bcrypt", "openssh-cert", "ssh-mldsa", "ssh-x509", "ssh-keypair"]
 
-[dev-dependencies]
+[dependencies]
+aes = { version = "0.9.4", features = ["zeroize"], optional = true }
+base64 = { version = "0.23", optional = true }
+blowfish = { version = "0.10.0", features = ["bcrypt", "zeroize"], optional = true }
+ctr = { version = "0.10.1", features = ["zeroize"], optional = true }
+ed25519-dalek = { version = "3.0.0", features = ["alloc"], optional = true }
+getrandom = { version = "0.4", features = ["sys_rng"], optional = true }
+ml-dsa = { version = "=0.1.2", default-features = false, features = ["alloc", "zeroize"], optional = true }
+p256 = { version = "0.14.0", default-features = false, features = ["ecdsa", "precomputed-tables", "std"], optional = true }
+p384 = { version = "0.14.0", default-features = false, features = ["ecdsa", "precomputed-tables", "std"], optional = true }
+p521 = { version = "0.14.1", default-features = false, features = ["ecdsa", "precomputed-tables", "std"], optional = true }
+pkcs1 = { version = "0.8.0", default-features = false, features = ["alloc"], optional = true }
+rsa = { version = "0.10.0", default-features = false, features = ["pkcs1v15", "std"], optional = true }
+sha2 = { version = "0.11", features = ["zeroize"], optional = true }
+subtle = { version = "2.6.1", optional = true }
+time = { version = "0.3", features = ["macros"], optional = true }
+zeroize = { version = "1.9.2", optional = true }
+
+[[example]]
+name = "der_to_authorized_key"
+required-features = ["ssh-x509"]
 
 [lints.rust]
 unsafe_code = "forbid"

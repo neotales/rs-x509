@@ -3,13 +3,14 @@
 use std::{fmt::Write as _, ops::Range};
 
 use super::BuilderError;
-use crate::der::{
-    DerCursor, DerError, DerTlv, has_tag, next_tlv, validated_tlv, write_bit_string, write_sequence,
-};
-use crate::pem::MAXIMUM_DECODED_LENGTH;
+use crate::der::{DerCursor, DerError, DerTlv, has_tag, next_tlv, validated_tlv};
+#[cfg(feature = "pki")]
+use crate::der::{write_bit_string, write_sequence};
+
+pub(super) const MAX_DOCUMENT_BYTES: usize = 1024 * 1024;
 
 pub(super) fn document(input: &[u8]) -> Result<DerTlv<'_>, DerError> {
-    if input.len() > MAXIMUM_DECODED_LENGTH {
+    if input.len() > MAX_DOCUMENT_BYTES {
         return Err(DerError);
     }
     let value = validated_tlv(input)?;
@@ -123,6 +124,7 @@ pub(super) fn range(der: &[u8], field: &[u8]) -> Range<usize> {
     start..start + field.len()
 }
 
+#[cfg(feature = "pki")]
 pub(super) fn signed_sequence(body: &[u8], alg: &[u8], signature: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(body.len() + alg.len() + signature.len() + 12);
     write_sequence(&mut out, |out| {

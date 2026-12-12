@@ -4,22 +4,30 @@ mod certificate;
 mod error;
 mod extensions;
 mod keys;
+#[cfg(feature = "ssh-keypair")]
+pub(crate) use keys::PrivateMaterial;
 mod name;
 mod request;
 mod signature;
-#[cfg(test)]
+#[cfg(all(test, feature = "pki"))]
 mod tests;
 mod values;
 mod wire;
 
-pub use certificate::{Certificate, CertificateBuilder, CertificateChain, Issuer};
+pub use certificate::{Certificate, CertificateChain};
+#[cfg(feature = "pki")]
+pub use certificate::{CertificateBuilder, Issuer};
 pub use error::BuilderError;
 pub use extensions::{
     AccessDescription, BasicConstraints, ExtendedKeyUsage, KeyUsage, ParsedExtension,
     SubjectAltName,
 };
-pub use keys::{KeyAlgorithm, PrivateKey, PublicKey};
+#[cfg(feature = "pki")]
+pub use keys::PrivateKey;
+pub use keys::{KeyAlgorithm, PublicKey};
 pub use name::DistinguishedName;
-pub use request::{CertificateRequest, RequestBuilder, VerifiedCertificateRequest};
+#[cfg(feature = "pki")]
+pub use request::RequestBuilder;
+pub use request::{CertificateRequest, VerifiedCertificateRequest};
 pub use signature::SignatureScheme;
 pub use values::{SerialNumber, Validity};

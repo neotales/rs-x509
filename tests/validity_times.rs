@@ -67,21 +67,22 @@
 // finding. Scoped to this file, so an undocumented public item in the crate is
 // still reported.
 #![allow(missing_docs)]
+#![cfg(all(feature = "openssh-cert", feature = "inspect"))]
 
 use neotales_x509::{
     OpenSshCertError,
-    openssh_cert::{self, OpenSshCertKind, OpenSshCertRequest},
+    openssh_cert::{self, OpenSshCertRequest, OpenSshCertificateKind},
 };
 
 /// The one conversion request every case shares, so a difference in the result
 /// is a difference in the validity window and nothing else.
 fn request() -> OpenSshCertRequest {
     OpenSshCertRequest {
-        kind: OpenSshCertKind::Host,
+        kind: OpenSshCertificateKind::Host,
         serial: 7,
         key_id: "validity".to_owned(),
         principals: vec!["server.example".to_owned()],
-        nonce: vec![9, 9],
+        nonce: Some(vec![9; 16]),
         critical_options: Vec::new(),
         extensions: Vec::new(),
     }
@@ -100,8 +101,10 @@ fn seed() -> [u8; 32] {
 /// unreadable certificate would otherwise be reported as a success.
 fn validity_window(der: &[u8]) -> Result<(u64, u64), OpenSshCertError> {
     let blob = openssh_cert::x509_to_openssh_certificate(der, &request(), &seed())?;
-    let certificate = openssh_cert::parse(&blob).expect("a certificate this crate signed parses");
-    Ok((certificate.valid_after, certificate.valid_before))
+    let certificate = openssh_cert::parse_untrusted_embedded_key(&blob)
+        .expect("a certificate this crate signed parses");
+    let fields = certificate.certificate();
+    Ok((fields.valid_after(), fields.valid_before()))
 }
 
 /// One ASN.1 time, as the bytes carry it rather than as the parser reads it.
@@ -216,13 +219,13 @@ const BOUNDARIES: [Boundary; 7] = [
         name: "2045",
         der: include_bytes!("fixtures/validity-2045.der").as_slice(),
         encodings: &[utc("450928000000Z"), utc("451127000000Z")],
-        expected: Ok((2_390_169_600, 2_395_353_600)),
+        expected: Ok((2_390_169_600, 2_395_353_601)),
     },
     Boundary {
         name: "2049",
         der: include_bytes!("fixtures/validity-2049.der").as_slice(),
         encodings: &[utc("490928000000Z"), utc("491127000000Z")],
-        expected: Ok((2_516_400_000, 2_521_584_000)),
+        expected: Ok((2_516_400_000, 2_521_584_001)),
     },
     Boundary {
         name: "2050",
@@ -231,13 +234,13 @@ const BOUNDARIES: [Boundary; 7] = [
             generalized("20500928000000Z"),
             generalized("20501127000000Z"),
         ],
-        expected: Ok((2_547_936_000, 2_553_120_000)),
+        expected: Ok((2_547_936_000, 2_553_120_001)),
     },
     Boundary {
         name: "notAfter 2136",
         der: include_bytes!("fixtures/validity-not-after-2136.der").as_slice(),
         encodings: &[utc("260928000000Z"), generalized("21361127000000Z")],
-        expected: Ok((1_790_553_600, 5_267_030_400)),
+        expected: Ok((1_790_553_600, 5_267_030_401)),
     },
     Boundary {
         name: "notBefore 1949",
@@ -331,13 +334,58 @@ fn a_short_and_a_long_encoding_coexist_in_one_certificate() {
         "one field is long-form and one is short-form"
     );
     // 2026-09-28 and 2136-11-27, both at midnight Zulu.
-    assert_eq!(validity_window(der), Ok((1_790_553_600, 5_267_030_400)));
+    assert_eq!(validity_window(der), Ok((1_790_553_600, 5_267_030_401)));
     // The far end of the window is a plain `u64`, so a 110-year certificate is
     // a large number rather than a special case.
     let (_, valid_before) = validity_window(der).expect("the 2136 certificate converts");
     assert!(
         valid_before > 1_u64 << 32,
         "the year 2136 is past 2^32 seconds"
+    );
+}
+
+#[test]
+fn maps_inclusive_x509_endpoint_and_rejects_an_inverted_window() {
+    let instant = (0x17, &b"700101000002Z"[..]);
+    assert_eq!(
+        validity_window(&certificate_with_times(instant, instant)),
+        Ok((2, 3))
+    );
+    let earlier = (0x17, &b"700101000001Z"[..]);
+    assert_eq!(
+        validity_window(&certificate_with_times(instant, earlier)),
+        Err(OpenSshCertError::InvalidTime)
+    );
+}
+
+#[test]
+fn refuses_out_of_policy_nonces_options_and_metadata_before_signing() {
+    let der = include_bytes!("fixtures/validity-2045.der");
+    let mut request = request();
+    for length in [0, 15, 1025] {
+        request.nonce = Some(vec![1; length]);
+        assert_eq!(
+            openssh_cert::x509_to_openssh_certificate(der, &request, &seed()),
+            Err(OpenSshCertError::InvalidCertificate)
+        );
+    }
+    request.nonce = None;
+    request.extensions = vec![("z".into(), vec![]), ("a".into(), vec![])];
+    assert_eq!(
+        openssh_cert::x509_to_openssh_certificate(der, &request, &seed()),
+        Err(OpenSshCertError::InvalidCertificate)
+    );
+    request.extensions.clear();
+    request.critical_options = vec![("z".into(), vec![]), ("z".into(), vec![])];
+    assert_eq!(
+        openssh_cert::x509_to_openssh_certificate(der, &request, &seed()),
+        Err(OpenSshCertError::InvalidCertificate)
+    );
+    request.critical_options.clear();
+    request.key_id = "a".repeat(neotales_x509::ssh_cert::MAX_CERTIFICATE_BYTES);
+    assert_eq!(
+        openssh_cert::x509_to_openssh_certificate(der, &request, &seed()),
+        Err(OpenSshCertError::LimitExceeded)
     );
 }
 
@@ -356,12 +404,12 @@ fn a_malformed_validity_field_is_a_typed_error_in_either_position() {
         (
             (0x17u8, &b"260928000000Z"[..]),
             (0x17, &b"451127000000Z"[..]),
-            Ok((1_790_553_600, 2_395_353_600)),
+            Ok((1_790_553_600, 2_395_353_601)),
         ),
         (
             (0x17, &b"260928000000Z"[..]),
             (0x18, &b"20501127000000Z"[..]),
-            Ok((1_790_553_600, 2_553_120_000)),
+            Ok((1_790_553_600, 2_553_120_001)),
         ),
     ] {
         assert_eq!(
@@ -430,8 +478,7 @@ fn der(tag: u8, content: &[u8]) -> Vec<u8> {
 ///
 /// It is structurally a real certificate — the same shape `openssl` writes, with
 /// the times left alone — so the only thing under test is what the validity
-/// parsing does with them. The public key is 32 zero bytes, which is a valid
-/// Ed25519 point encoding and irrelevant to the times.
+/// parsing does with them. The public key is a valid Ed25519 fixture point.
 fn certificate_with_times(not_before: (u8, &[u8]), not_after: (u8, &[u8])) -> Vec<u8> {
     let algorithm = der(0x30, &der(0x06, &[0x2b, 0x65, 0x70]));
 
@@ -439,7 +486,8 @@ fn certificate_with_times(not_before: (u8, &[u8]), not_after: (u8, &[u8])) -> Ve
     spki_content.push(0x03);
     spki_content.push(33);
     spki_content.push(0);
-    spki_content.extend_from_slice(&[0; 32]);
+    let key = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
+    spki_content.extend_from_slice(key.verifying_key().as_bytes());
     let spki = der(0x30, &spki_content);
 
     let validity = der(

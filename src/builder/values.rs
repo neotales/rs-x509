@@ -137,6 +137,7 @@ impl SerialNumber {
     ///
     /// # Errors
     /// Returns [`BuilderError::Entropy`] if randomness fails or sampling is exhausted.
+    #[cfg(feature = "pki")]
     pub fn random() -> Result<Self, BuilderError> {
         for _ in 0..128 {
             let mut bytes = [0; 16];

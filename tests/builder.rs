@@ -1,12 +1,15 @@
 //! Public PKI API, signature matrix, and issuance policy tests.
+#![cfg(feature = "pki")]
 
 use std::net::IpAddr;
 
+#[cfg(feature = "pem")]
+use neotales_x509::pem;
 use neotales_x509::{
     AccessDescription, BasicConstraints, BuilderError, Certificate, CertificateBuilder,
     CertificateChain, CertificateRequest, DistinguishedName, ExtendedKeyUsage, Issuer,
     KeyAlgorithm, KeyUsage, ParsedExtension, PrivateKey, PublicKey, RequestBuilder, SerialNumber,
-    SignatureScheme, SubjectAltName, Validity, pem,
+    SignatureScheme, SubjectAltName, Validity,
 };
 use time::{
     Duration, OffsetDateTime, PlainDateTime,
@@ -141,10 +144,17 @@ fn ed25519_and_all_nist_curves_sign_three_level_hierarchies() {
         let key = PrivateKey::generate(algorithm).unwrap();
         assert_eq!(key.algorithm(), algorithm);
         assert_eq!(key.default_signature_scheme(), scheme);
-        let reloaded = PrivateKey::from_pkcs8_pem(&key.to_pkcs8_pem().unwrap()).unwrap();
+        let reloaded = PrivateKey::from_pkcs8_der(&key.to_pkcs8_der().unwrap()).unwrap();
         assert!(key.public_key().same_key(&reloaded.public_key()));
-        let public = PublicKey::from_spki_pem(&key.public_key().to_spki_pem().unwrap()).unwrap();
+        let public = PublicKey::from_spki_der(key.public_key().as_spki_der()).unwrap();
         assert_eq!(key.public_key(), public);
+        #[cfg(feature = "pem")]
+        {
+            let reloaded = PrivateKey::from_pkcs8_pem(&key.to_pkcs8_pem().unwrap()).unwrap();
+            assert!(key.public_key().same_key(&reloaded.public_key()));
+            let reloaded = PublicKey::from_spki_pem(&public.to_spki_pem().unwrap()).unwrap();
+            assert_eq!(public, reloaded);
+        }
         check_hierarchy(key, PrivateKey::generate(algorithm).unwrap(), scheme);
     }
 }
@@ -159,7 +169,7 @@ fn all_six_rsa_schemes_sign_three_level_hierarchies() {
         SignatureScheme::RsaPkcs1Sha256
     );
     let root_der = root.to_pkcs8_der().unwrap();
-    let intermediate_pem = intermediate.to_pkcs8_pem().unwrap();
+    let intermediate_der = intermediate.to_pkcs8_der().unwrap();
     for scheme in [
         SignatureScheme::RsaPkcs1Sha256,
         SignatureScheme::RsaPkcs1Sha384,
@@ -170,7 +180,7 @@ fn all_six_rsa_schemes_sign_three_level_hierarchies() {
     ] {
         check_hierarchy(
             PrivateKey::from_pkcs8_der(&root_der).unwrap(),
-            PrivateKey::from_pkcs8_pem(&intermediate_pem).unwrap(),
+            PrivateKey::from_pkcs8_der(&intermediate_der).unwrap(),
             scheme,
         );
     }
@@ -206,7 +216,12 @@ fn proof_of_possession_does_not_authorize_requested_fields() {
         validity,
     );
     for (request, key) in [(request, subject_key), (generated, generated_key)] {
-        let parsed = CertificateRequest::from_pem(&request.to_pem().unwrap()).unwrap();
+        #[cfg(feature = "pem")]
+        assert_eq!(
+            CertificateRequest::from_pem(&request.to_pem().unwrap()).unwrap(),
+            request
+        );
+        let parsed = CertificateRequest::from_der(request.as_der()).unwrap();
         assert_eq!(parsed, request);
         assert!(!parsed.has_challenge_password());
         let mut trailing = parsed.as_der().to_vec();
@@ -262,8 +277,7 @@ fn proof_of_possession_does_not_authorize_requested_fields() {
     }
 }
 
-#[test]
-fn certificate_inspection_round_trips_typed_and_raw_fields() {
+fn inspection_issuer() -> Issuer {
     let (root, _) = root(None);
     let mid_key = PrivateKey::generate_p384().unwrap();
     let mid = root
@@ -273,7 +287,19 @@ fn certificate_inspection_round_trips_typed_and_raw_fields() {
             NOW,
         )
         .unwrap();
-    let mid = Issuer::from_pem(&mid.to_pem().unwrap(), &mid_key.to_pkcs8_pem().unwrap()).unwrap();
+    #[cfg(feature = "pem")]
+    assert_eq!(
+        Issuer::from_pem(&mid.to_pem().unwrap(), &mid_key.to_pkcs8_pem().unwrap())
+            .unwrap()
+            .certificate(),
+        &mid
+    );
+    Issuer::new(mid, mid_key).unwrap()
+}
+
+#[test]
+fn certificate_inspection_round_trips_typed_and_raw_fields() {
+    let mid = inspection_issuer();
     assert_eq!(mid.path_len_constraint(), Some(0));
     let subject = DistinguishedName::parse(r"CN=One\, Two, O=Example, C=US, DC=example").unwrap();
     let key = PrivateKey::generate_ed25519().unwrap().public_key();
@@ -311,7 +337,7 @@ fn certificate_inspection_round_trips_typed_and_raw_fields() {
         .extra_extension("1.2.3.100", true, [4, 1, 42])
         .unwrap();
     let issued = mid.issue_at(&builder, &key, NOW).unwrap();
-    let leaf = Certificate::from_pem(&issued.to_pem().unwrap()).unwrap();
+    let leaf = Certificate::from_der(issued.as_der()).unwrap();
     assert_eq!(issued, leaf);
     assert_eq!(leaf.version(), 3);
     assert_eq!(leaf.serial_number(), serial);
@@ -367,7 +393,7 @@ fn certificate_inspection_round_trips_typed_and_raw_fields() {
 }
 
 #[test]
-fn leaf_first_pem_bundle_preserves_order_without_validating_a_path() {
+fn leaf_first_bundle_preserves_order_without_validating_a_path() {
     let key = PrivateKey::generate_ed25519().unwrap();
     let cert = |cn| {
         CertificateBuilder::new(name(cn), window())
@@ -382,12 +408,13 @@ fn leaf_first_pem_bundle_preserves_order_without_validating_a_path() {
     assert!(!bundle.is_empty());
     assert_eq!(bundle.leaf(), &leaf);
     assert_eq!(bundle.intermediates(), &bundle.as_slice()[1..]);
-    let pem = bundle.to_pem().unwrap();
-    assert!(Certificate::from_pem(&pem).is_err());
-    assert_eq!(
-        CertificateChain::from_pem(&pem).unwrap().into_vec(),
-        bundle.into_vec()
-    );
+    #[cfg(feature = "pem")]
+    {
+        let pem = bundle.to_pem().unwrap();
+        assert!(Certificate::from_pem(&pem).is_err());
+        assert_eq!(CertificateChain::from_pem(&pem).unwrap(), bundle);
+    }
+    assert_eq!(bundle.into_vec()[0], leaf);
     assert_eq!(
         CertificateChain::new(Vec::new()),
         Err(BuilderError::EmptyChain)
@@ -806,6 +833,7 @@ fn key_errors_are_immediate_and_debug_is_redacted() {
         PrivateKey::from_pkcs8_der(&encoded).unwrap_err(),
         BuilderError::InvalidKey
     );
+    #[cfg(feature = "pem")]
     assert!(
         PrivateKey::from_pkcs8_pem(&pem::encode_zeroizing("RSA PRIVATE KEY", &encoded).unwrap())
             .is_err()

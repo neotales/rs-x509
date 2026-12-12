@@ -1,7 +1,9 @@
 use super::{BuilderError, wire};
+#[cfg(feature = "pki")]
+use crate::der::write_constructed;
 use crate::der::{
-    DerError, DerTlv, has_tag, write_constructed, write_ia5_string, write_oid,
-    write_printable_string, write_sequence, write_utf8_string,
+    DerError, DerTlv, has_tag, write_ia5_string, write_oid, write_printable_string, write_sequence,
+    write_utf8_string,
 };
 
 const CN: &str = "2.5.4.3";
@@ -183,6 +185,7 @@ impl DistinguishedName {
         self
     }
 
+    #[cfg(feature = "pki")]
     pub(super) fn encode(&self) -> Result<Vec<u8>, BuilderError> {
         let mut content = Vec::new();
         for rdn in &self.rdns {

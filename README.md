@@ -1,6 +1,6 @@
 # neotales-x509
 
-Turn an OpenSSH key pair into a self-signed X.509 certificate, or carry an X.509 certificate as an RFC 6187 authorized-key line. Convert OpenSSH certificate wire data, encode and decode PEM, and use named OIDs instead of scattering identifier strings through your code. You choose who to trust; this crate handles the bytes.
+Issue and inspect X.509 certificates, exchange PKCS#10 requests, and encode PEM. Opt in to SSH certificate transport, OpenSSH CA-pinned verification, or OpenSSH key-pair conversion. This crate does not validate PKIX paths or revocation status.
 
 By [x0craft](https://github.com/x0craft).
 
@@ -14,73 +14,49 @@ By [x0craft](https://github.com/x0craft).
 cargo add neotales-x509
 ```
 
-## What you can do 🔧
+## Cargo features
 
-- 🔁 **Convert DER certificates to RFC 6187 SSH blobs or authorized-key lines.** Use `ssh::to_ssh_wire` and `ssh::to_authorized_key`. Reverse the conversion with `ssh::from_ssh_wire` and `ssh::from_authorized_key`.
-- 🔑 **Build an X.509 key pair from an OpenSSH key pair.** `ssh_keypair_to_x509` returns a self-signed certificate, PKCS#8 private-key PEM, and SPKI public-key PEM. It accepts Ed25519, P-256 ECDSA, and RSA. OpenSSH private keys may use bcrypt and AES-256-CTR encryption.
-- 🔄 **Convert OpenSSH certificates and X.509 identities.** Use `openssh_cert::x509_to_openssh_certificate`, `openssh_cert::parse`, `openssh_cert::to_wire`, and `openssh_cert::openssh_certificate_to_x509_identity`.
-- ✅ **Parse and verify SSH certificates.** `ssh_cert::parse_certificate` parses the certificate, and `ssh_cert::verify_certificate` checks its signature.
-- 📄 **Encode and decode PEM.** `pem::encode` and `pem::decode` handle one DER block.
-- 🏷️ **Use named object identifiers.** The crate exports `ED25519_OID` and the `oids` module.
+The defaults are `pki` and `pem`. Disable default features for the dependency-free OID catalog or to choose only the capabilities you need.
 
-The SSH certificate conversions support RSA, P-256 ECDSA, and Ed25519. An OpenSSH certificate contains no private key.
+| Feature | Capability |
+| --- | --- |
+| `pem` | Bounded PEM blocks and bundles |
+| `inspect` | DER certificate and CSR inspection and signature checks |
+| `pki` | Key generation and import, certificate issuance, and CSR signing; includes `inspect` |
+| `ssh-x509` | Counted RFC 6187 transport and a separate legacy two-string codec |
+| `openssh-cert` | Classical OpenSSH v01 parsing and CA-pinned verification; the `openssh_cert` conversion adapter also requires `inspect` |
+| `ssh-mldsa` | ML-DSA and composite SSH certificate algorithms; includes `openssh-cert` |
+| `openssh-bcrypt` | OpenSSH bcrypt key derivation |
+| `ssh-keypair` | OpenSSH, PKCS#1, and PKCS#8 import and self-signed conversion; includes `pki`, `pem`, and `openssh-bcrypt` |
+| `ssh-compat` | All SSH features |
 
 ## Convert a DER certificate
 
-This runnable example takes DER bytes and prints the corresponding authorized-key line:
+The included example takes an RSA or NIST ECDSA leaf in DER and writes a counted RFC 6187 authorized-key record:
 
-```rust
-use neotales_x509::ssh;
-
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let certificate_der = std::fs::read("certificate.der")?;
-    let authorized_key = ssh::to_authorized_key(&certificate_der)?;
-    println!("{authorized_key}");
-    Ok(())
-}
+```sh
+cargo run --no-default-features --features ssh-x509 --example der_to_authorized_key -- certificate.der
 ```
 
-Run it with `cargo run --example der_to_authorized_key -- certificate.der` after saving the code as `examples/der_to_authorized_key.rs`.
+For existing two-string records, use `ssh::{to_legacy_ssh_wire, from_legacy_ssh_wire, to_legacy_authorized_key, from_legacy_authorized_key}`. These functions preserve the nonstandard legacy format, including its Ed25519 name. RFC 6187 does not define an Ed25519 key algorithm.
 
-## Create a self-signed X.509 key pair 🔐
+## Verify and convert OpenSSH certificates
 
-This is the call shape for converting an OpenSSH private key and matching public key. The fixture directory has no OpenSSH private key, so this sample is not a runnable example and has not been executed. Supply key contents from your own source.
+Use `ssh_cert::verify_certificate_with_policy` with your trusted CA key, expected role and principal, and verification time. Critical options are rejected by default. If you allow one, follow `VerificationPolicy`'s enforcement requirements. Pass the verified result to `openssh_cert::verified_openssh_certificate_to_x509_identity` to retain the signer and restrictions. `parse_untrusted_embedded_key` and `untrusted_openssh_certificate_to_x509_identity` check integrity against the embedded key, not against a trusted CA.
 
-```rust
-use neotales_x509::{SshKeyToX509, ssh_keypair_to_x509};
+`openssh_cert::x509_to_openssh_certificate` is a raw signer. Authorize the source X.509 certificate, principal mapping, and lifetime before calling it.
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let private_key: &str = "contents of an OpenSSH private key";
-    let public_key: &str = "ssh-ed25519 ...";
+## Import an OpenSSH key pair
 
-    let key_pair = ssh_keypair_to_x509(
-        private_key,
-        public_key,
-        &SshKeyToX509 {
-            common_name: "host.example".to_owned(),
-            not_before_unix: 1_700_000_000,
-            not_after_unix: 1_731_536_000,
-        },
-        None,
-    )?;
-
-    let certificate_pem: String = key_pair.certificate_pem;
-    let private_key_pem = key_pair.private_key_pem;
-    let public_key_pem: String = key_pair.public_key_pem;
-    println!("{certificate_pem}");
-    println!("{}", private_key_pem.as_str());
-    println!("{public_key_pem}");
-    Ok(())
-}
-```
-
-The fields shown are `certificate_pem: String`, `private_key_pem: Zeroizing<String>`, and `public_key_pem: String`. This is a call-shape example, not a runnable key fixture. No OpenSSH private key exists in `tests/fixtures`, so the sample has not been executed.
+With `ssh-keypair` enabled, `ssh_keypair_to_x509` imports matching Ed25519, P-256 or balanced RSA keys. It accepts unencrypted OpenSSH containers and legacy bcrypt/AES-256-CTR containers. The result exposes `certificate()`, `private_key()`, and `public_key()`; call `private_key().to_pkcs8_pem()` only when you need an unencrypted, zeroizing export. Never log or print that export.
 
 ## Test 🧪
 
 ```sh
-cargo test
+cargo test --all-features
 ```
+
+The Unix interop tests require OpenSSH `ssh-keygen` on `PATH`.
 
 ## Licence 📜
 

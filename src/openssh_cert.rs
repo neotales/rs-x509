@@ -1,13 +1,12 @@
 //! Conversion between X.509 certificates and OpenSSH v01 certificates.
 //!
 //! The OpenSSH certificate format is distinct from the RFC 6187 public-key
-//! wire format in [`crate::ssh`]. This module supports Ed25519, RSA, and P-256
-//! certified keys. Every certificate signature must be an Ed25519 signature
-//! made by the certificate's Ed25519 authority key.
+//! wire format. This module converts Ed25519, RSA, and P-256 certified keys.
+//! Issuance uses an Ed25519 CA. For trusted identity extraction, start with
+//! a CA-verified certificate, not an embedded-key integrity check.
 
 use core::convert::TryFrom;
-use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
-use zeroize::Zeroizing;
+use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
 
 use crate::ED25519_ALGORITHM_IDENTIFIER;
 
@@ -16,7 +15,13 @@ use crate::der::{
     parse_algorithm_identifier, validated_tlv, write_bit_string, write_integer_unsigned, write_oid,
     write_sequence, write_tlv,
 };
-use crate::ssh_wire::{positive_mpint_magnitude, write_positive_mpint};
+use crate::rsa_components::uint_from_be;
+pub use crate::ssh_cert::CertificateType as OpenSshCertificateKind;
+use crate::ssh_cert::{
+    self, Certificate, CertificateError, CertificateOption, MAX_CERTIFICATE_BYTES, MAX_EXTENSIONS,
+    MAX_OPTIONS, MAX_PRINCIPALS, VerifiedCertificate,
+};
+use crate::ssh_wire::{Reader, WireError, write_positive_mpint, write_string};
 
 const ED25519_CERT_TYPE: &str = "ssh-ed25519-cert-v01@openssh.com";
 const RSA_CERT_TYPE: &str = "ssh-rsa-cert-v01@openssh.com";
@@ -38,23 +43,11 @@ const TAG_SEQUENCE: u32 = 16;
 const ED25519_PUBLIC_KEY_LENGTH: usize = 32;
 const ED25519_SIGNATURE_LENGTH: usize = 64;
 const P256_POINT_LENGTH: usize = 65;
-const NONCE_MAX_LENGTH: usize = 64;
-
-/// The user or host role encoded by an OpenSSH certificate.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(u32)]
-pub enum OpenSshCertKind {
-    /// A user certificate (`type` 1).
-    User = 1,
-    /// A host certificate (`type` 2).
-    Host = 2,
-}
-
-/// The long-form name for [`OpenSshCertKind`].
-pub type OpenSshCertificateKind = OpenSshCertKind;
+const NONCE_MAX_LENGTH: usize = 1024;
 
 /// A public key carried by a supported OpenSSH v01 certificate.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum CertifiedPublicKey {
     /// An Ed25519 public key.
     Ed25519([u8; ED25519_PUBLIC_KEY_LENGTH]),
@@ -71,61 +64,63 @@ pub enum CertifiedPublicKey {
     EcdsaP256([u8; P256_POINT_LENGTH]),
 }
 
-/// A parsed and signature-verified OpenSSH v01 certificate.
+/// An OpenSSH v01 certificate checked against its own embedded key, not a trusted CA.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct OpenSshCertificate {
-    /// The certified public key.
-    pub certified_key: CertifiedPublicKey,
-    /// The certificate nonce.
-    pub nonce: Vec<u8>,
-    /// The certificate serial number.
-    pub serial: u64,
-    /// Whether this is a user or host certificate.
-    pub kind: OpenSshCertKind,
-    /// The human-readable key identifier.
-    pub key_id: String,
-    /// The principals certified by the authority.
-    pub principals: Vec<String>,
-    /// The inclusive start of the validity interval, in Unix seconds.
-    pub valid_after: u64,
-    /// The exclusive end of the validity interval, in Unix seconds.
-    pub valid_before: u64,
-    /// Critical option name/value tuples.
-    pub critical_options: Vec<(String, Vec<u8>)>,
-    /// Non-critical extension name/value tuples.
-    pub extensions: Vec<(String, Vec<u8>)>,
-    /// The Ed25519 certificate authority public key.
-    pub signature_key: [u8; ED25519_PUBLIC_KEY_LENGTH],
-    /// The Ed25519 certificate signature.
-    pub signature: [u8; ED25519_SIGNATURE_LENGTH],
+    certified_key: CertifiedPublicKey,
+    fields: Certificate,
+    wire: Vec<u8>,
+}
+
+impl OpenSshCertificate {
+    /// Borrows the certified subject key.
+    #[must_use]
+    pub const fn certified_key(&self) -> &CertifiedPublicKey {
+        &self.certified_key
+    }
+
+    /// Borrows the immutable parsed metadata. It is not authenticated.
+    #[must_use]
+    pub const fn certificate(&self) -> &Certificate {
+        &self.fields
+    }
+
+    /// Borrows the original signed wire bytes.
+    #[must_use]
+    pub fn as_wire(&self) -> &[u8] {
+        &self.wire
+    }
 }
 
 /// Certificate metadata supplied when converting X.509 to OpenSSH.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct OpenSshCertRequest {
     /// Whether to issue a user or host certificate.
-    pub kind: OpenSshCertKind,
+    pub kind: OpenSshCertificateKind,
     /// The OpenSSH certificate serial number.
     pub serial: u64,
     /// The human-readable key identifier.
     pub key_id: String,
     /// The principals certified by the authority.
     pub principals: Vec<String>,
-    /// A nonce between 1 and 64 bytes, inclusive.
-    pub nonce: Vec<u8>,
+    /// An explicit 16–1024 byte nonce, or `None` for a random 32-byte nonce.
+    pub nonce: Option<Vec<u8>>,
     /// Critical option name/value tuples.
     pub critical_options: Vec<(String, Vec<u8>)>,
     /// Non-critical extension name/value tuples.
     pub extensions: Vec<(String, Vec<u8>)>,
 }
 
-/// The public identity recovered from an OpenSSH certificate.
+/// Public identity and restrictions recovered from an OpenSSH certificate.
+///
+/// This is not an X.509 certificate or a proof of trust. At authentication
+/// boundaries, obtain it only from the CA-verified conversion path.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct X509Identity {
     /// A DER SubjectPublicKeyInfo for the certified key.
     pub subject_public_key_info: Vec<u8>,
     /// Whether the certificate is for a user or host.
-    pub kind: OpenSshCertKind,
+    pub certificate_type: OpenSshCertificateKind,
     /// The certificate serial number.
     pub serial: u64,
     /// The human-readable key identifier.
@@ -136,10 +131,17 @@ pub struct X509Identity {
     pub valid_after: u64,
     /// The exclusive end of the validity interval, in Unix seconds.
     pub valid_before: u64,
+    /// The signing key as a plain SSH public-key blob.
+    pub signature_key_blob: Vec<u8>,
+    /// Original signed critical options. Honor all applicable restrictions.
+    pub critical_options: Vec<CertificateOption>,
+    /// Original signed non-critical extensions.
+    pub extensions: Vec<CertificateOption>,
 }
 
 /// An error converting an X.509 or OpenSSH v01 certificate.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum OpenSshCertError {
     /// The certificate is malformed or structurally invalid.
     InvalidCertificate,
@@ -156,8 +158,12 @@ pub enum OpenSshCertError {
     /// was is recorded internally and is not yet published, so a caller is told
     /// that a time is the problem and not which of the two fields was.
     InvalidTime,
-    /// The Ed25519 certificate signature is invalid.
+    /// The OpenSSH certificate signature is invalid.
     BadSignature,
+    /// A certificate, request or list exceeds a size limit.
+    LimitExceeded,
+    /// The operating system could not supply a nonce.
+    Entropy,
 }
 
 impl std::fmt::Display for OpenSshCertError {
@@ -170,17 +176,25 @@ impl std::fmt::Display for OpenSshCertError {
             Self::InvalidSsh => formatter.write_str("invalid OpenSSH certificate wire format"),
             Self::InvalidTime => formatter.write_str("invalid X.509 certificate time"),
             Self::BadSignature => formatter.write_str("invalid OpenSSH certificate signature"),
+            Self::LimitExceeded => {
+                formatter.write_str("OpenSSH certificate or request exceeds a size limit")
+            }
+            Self::Entropy => {
+                formatter.write_str("operating-system entropy unavailable for OpenSSH nonce")
+            }
         }
     }
 }
 
 impl std::error::Error for OpenSshCertError {}
 
-/// Converts a DER X.509 certificate into a signed OpenSSH v01 certificate.
+/// Low-level signer for a new OpenSSH v01 certificate using an Ed25519 CA seed.
 ///
 /// The X.509 certificate supplies the certified public key and validity
-/// window. All other OpenSSH metadata comes from `request`. The X.509
-/// certificate signature is not validated.
+/// window. The caller **must** authorize the source X.509 certificate, the
+/// principal and role mapping in `request`, and the resulting lifetime before
+/// calling. This function does not validate an X.509 signature, path, usage,
+/// revocation status, or proof of subject-key possession.
 ///
 /// # The validity window
 ///
@@ -188,14 +202,9 @@ impl std::error::Error for OpenSshCertError {}
 /// whose two-digit year is expanded through the 1950 pivot, and a
 /// `GeneralizedTime`, whose four-digit year RFC 5280 §4.1.2.5 requires for a
 /// date on or after 2050 and which is the only one of the two that can name a
-/// date before 1950. Both are Zulu time with seconds; the offsets and the
-/// reduced-precision forms the RFC also permits are rejected, as is a date the
-/// OpenSSH validity fields cannot carry — an OpenSSH `valid_after` and
-/// `valid_before` are `u64` seconds since the Unix epoch, so a validity date
-/// before 1970 has no representation and is rejected rather than wrapped. That
-/// is a property of the wire format rather than of this parser, and it is why a
-/// `GeneralizedTime` before 1950 is still refused after its year is read
-/// correctly.
+/// date before 1950. Only Zulu time with seconds is accepted. Pre-epoch
+/// dates and inverted intervals are rejected. X.509 `notAfter` is inclusive;
+/// a checked one-second addition maps it to OpenSSH's exclusive `valid_before`.
 ///
 /// # Errors
 ///
@@ -206,37 +215,35 @@ pub fn x509_to_openssh_certificate(
     request: &OpenSshCertRequest,
     ca_seed: &[u8; 32],
 ) -> Result<Vec<u8>, OpenSshCertError> {
+    validate_request(request)?;
     let parsed = parse_x509_certificate(certificate_der)?;
-    let mut certificate = OpenSshCertificate {
-        certified_key: parsed.certified_key,
-        nonce: request.nonce.clone(),
-        serial: request.serial,
-        kind: request.kind,
-        key_id: request.key_id.clone(),
-        principals: request.principals.clone(),
-        valid_after: parsed.valid_after,
-        valid_before: parsed.valid_before,
-        critical_options: request.critical_options.clone(),
-        extensions: request.extensions.clone(),
-        signature_key: [0; ED25519_PUBLIC_KEY_LENGTH],
-        signature: [0; ED25519_SIGNATURE_LENGTH],
+    let mut fresh_nonce = [0; 32];
+    let nonce = if let Some(nonce) = &request.nonce {
+        nonce
+    } else {
+        getrandom::fill(&mut fresh_nonce).map_err(|_| OpenSshCertError::Entropy)?;
+        &fresh_nonce[..]
     };
 
-    let seed_copy = Zeroizing::new(*ca_seed);
-    let signing_key = SigningKey::from_bytes(&seed_copy);
-    certificate.signature_key = signing_key.verifying_key().to_bytes();
-    let signed_data = encode_signed_data(&certificate)?;
+    let signing_key = SigningKey::from_bytes(ca_seed);
+    let mut wire = encode_signed_data(
+        &parsed,
+        request,
+        nonce,
+        signing_key.verifying_key().as_bytes(),
+    )?;
     let signature = signing_key
-        .try_sign(&signed_data)
+        .try_sign(&wire)
         .map_err(|_| OpenSshCertError::InvalidCertificate)?;
-    certificate.signature = signature.to_bytes();
-    to_wire(&certificate)
+    write_ssh_string(&mut wire, &build_signature_blob(&signature.to_bytes())?)?;
+    Ok(wire)
 }
 
-/// Parses an OpenSSH v01 certificate and verifies its Ed25519 signature.
+/// Checks an OpenSSH v01 certificate against the blob's **own embedded key**.
 ///
-/// RSA and P-256 certificates are accepted only when the certificate signature
-/// and signature key use `ssh-ed25519`.
+/// This checks integrity only. The signer is not trusted and the result must
+/// not be used as an authentication decision. Use
+/// [`ssh_cert::verify_certificate_with_policy`] to authenticate the CA.
 ///
 /// # Errors
 ///
@@ -244,109 +251,85 @@ pub fn x509_to_openssh_certificate(
 /// unsupported certificate or signature algorithm, a non-empty reserved
 /// field, trailing data, an invalid public key, or a bad certificate
 /// signature.
-pub fn parse(blob: &[u8]) -> Result<OpenSshCertificate, OpenSshCertError> {
-    let mut remaining = blob;
-    let certificate_type = read_ssh_string(&mut remaining)?;
-    validate_certificate_type(certificate_type)?;
-    let nonce = read_ssh_string(&mut remaining)?.to_vec();
-    validate_nonce(&nonce)?;
-    let certified_key = parse_certificate_key(certificate_type, &mut remaining)?;
-
-    let serial = read_u64(&mut remaining)?;
-    let type_value = read_u32(&mut remaining)?;
-    let kind = match type_value {
-        1 => OpenSshCertKind::User,
-        2 => OpenSshCertKind::Host,
-        _ => return Err(OpenSshCertError::InvalidCertificate),
-    };
-    let key_id = read_utf8_string(&mut remaining)?;
-    let principals = parse_principals(read_ssh_string(&mut remaining)?)?;
-    let valid_after = read_u64(&mut remaining)?;
-    let valid_before = read_u64(&mut remaining)?;
-    let critical_options = parse_tuples(read_ssh_string(&mut remaining)?)?;
-    let extensions = parse_tuples(read_ssh_string(&mut remaining)?)?;
-    let reserved = read_ssh_string(&mut remaining)?;
-    if !reserved.is_empty() {
+pub fn parse_untrusted_embedded_key(wire: &[u8]) -> Result<OpenSshCertificate, OpenSshCertError> {
+    let fields = ssh_cert::verify_embedded_key(wire).map_err(map_certificate_error)?;
+    if fields.nonce().is_empty() || fields.nonce().len() > NONCE_MAX_LENGTH {
         return Err(OpenSshCertError::InvalidCertificate);
     }
-
-    let signature_key = parse_signature_key(read_ssh_string(&mut remaining)?)?;
-    let signed_data_length = blob
-        .len()
-        .checked_sub(remaining.len())
-        .ok_or(OpenSshCertError::InvalidSsh)?;
-    let signed_data = blob
-        .get(..signed_data_length)
-        .ok_or(OpenSshCertError::InvalidSsh)?;
-    let signature = parse_signature(read_ssh_string(&mut remaining)?)?;
-    if !remaining.is_empty() {
-        return Err(OpenSshCertError::InvalidSsh);
-    }
-    verify_signature(&signature_key, &signature, signed_data)?;
-
+    let certified_key = certified_key_from_ssh(fields.subject_public_key_blob())?;
     Ok(OpenSshCertificate {
         certified_key,
-        nonce,
-        serial,
-        kind,
-        key_id,
-        principals,
-        valid_after,
-        valid_before,
-        critical_options,
-        extensions,
-        signature_key,
-        signature,
+        fields,
+        wire: wire.to_vec(),
     })
 }
 
-/// Encodes an OpenSSH v01 certificate after re-verifying its signature.
-///
-/// A certificate whose fields do not agree with its stored Ed25519 signature
-/// is rejected with [`OpenSshCertError::BadSignature`]. The reserved field is
-/// always encoded as empty.
-///
-/// # Errors
-///
-/// Returns an error for invalid field values, SSH fields too large to encode,
-/// or a bad Ed25519 signature.
-pub fn to_wire(certificate: &OpenSshCertificate) -> Result<Vec<u8>, OpenSshCertError> {
-    let signed_data = encode_signed_data(certificate)?;
-    verify_signature(
-        &certificate.signature_key,
-        &certificate.signature,
-        &signed_data,
-    )?;
-
-    let signature_blob = build_signature_blob(&certificate.signature)?;
-    let mut wire = signed_data;
-    write_ssh_string(&mut wire, &signature_blob)?;
-    Ok(wire)
+/// Copies the original signed OpenSSH wire bytes without re-encoding.
+#[must_use]
+pub fn to_wire(certificate: &OpenSshCertificate) -> Vec<u8> {
+    certificate.wire.clone()
 }
 
-/// Recovers the public X.509 identity carried by an OpenSSH certificate.
+/// Recovers an **untrusted** public identity and metadata from an OpenSSH certificate.
 ///
 /// This function emits a DER SubjectPublicKeyInfo, not a signed X.509
-/// certificate. The returned identity also contains the OpenSSH validity and
-/// principal metadata.
+/// certificate. It checks the signature using only the key from the blob.
+/// Do not use its result for authentication.
 ///
 /// # Errors
 ///
 /// Returns an error for malformed or unsupported OpenSSH certificates, a bad
-/// Ed25519 signature, or a certified key that cannot be represented as a DER
+/// signature, or a certified key that cannot be represented as a DER
 /// SubjectPublicKeyInfo.
-pub fn openssh_certificate_to_x509_identity(blob: &[u8]) -> Result<X509Identity, OpenSshCertError> {
-    let certificate = parse(blob)?;
-    let subject_public_key_info = build_subject_public_key_info(&certificate.certified_key)?;
-    Ok(X509Identity {
-        subject_public_key_info,
-        kind: certificate.kind,
-        serial: certificate.serial,
-        key_id: certificate.key_id,
-        principals: certificate.principals,
-        valid_after: certificate.valid_after,
-        valid_before: certificate.valid_before,
-    })
+pub fn untrusted_openssh_certificate_to_x509_identity(
+    wire: &[u8],
+) -> Result<X509Identity, OpenSshCertError> {
+    let certificate = parse_untrusted_embedded_key(wire)?;
+    Ok(identity(
+        certificate.certificate(),
+        certificate.certified_key(),
+    ))
+}
+
+/// Recovers the identity, CA key and restrictions from a CA-verified certificate.
+///
+/// The result is metadata and a DER SPKI, not a signed X.509 certificate.
+/// Continue to honor the verification policy's application-side restrictions.
+///
+/// # Errors
+/// Rejects subject key algorithms this adapter cannot encode.
+pub fn verified_openssh_certificate_to_x509_identity(
+    verified: &VerifiedCertificate,
+) -> Result<X509Identity, OpenSshCertError> {
+    let certificate = verified.certificate();
+    let key = certified_key_from_ssh(certificate.subject_public_key_blob())?;
+    Ok(identity(certificate, &key))
+}
+
+fn identity(certificate: &Certificate, key: &CertifiedPublicKey) -> X509Identity {
+    X509Identity {
+        subject_public_key_info: build_subject_public_key_info(key),
+        certificate_type: certificate.certificate_type(),
+        serial: certificate.serial(),
+        key_id: certificate.key_id().to_owned(),
+        principals: certificate.principals().to_vec(),
+        valid_after: certificate.valid_after(),
+        valid_before: certificate.valid_before(),
+        signature_key_blob: certificate.signature_key_blob().to_vec(),
+        critical_options: certificate.critical_options().to_vec(),
+        extensions: certificate.extensions().to_vec(),
+    }
+}
+
+fn map_certificate_error(error: CertificateError) -> OpenSshCertError {
+    match error {
+        CertificateError::UnsupportedAlgorithm => OpenSshCertError::UnsupportedAlgorithm,
+        CertificateError::InvalidSignature => OpenSshCertError::BadSignature,
+        CertificateError::LimitExceeded | CertificateError::Wire(WireError::LimitExceeded) => {
+            OpenSshCertError::LimitExceeded
+        }
+        _ => OpenSshCertError::InvalidSsh,
+    }
 }
 
 struct X509KeyAndValidity {
@@ -356,6 +339,9 @@ struct X509KeyAndValidity {
 }
 
 fn parse_x509_certificate(der: &[u8]) -> Result<X509KeyAndValidity, OpenSshCertError> {
+    if der.len() > MAX_CERTIFICATE_BYTES {
+        return Err(OpenSshCertError::LimitExceeded);
+    }
     let certificate = validated_tlv(der).map_err(|_| OpenSshCertError::InvalidCertificate)?;
     if !has_tag(certificate, CLASS_UNIVERSAL, TAG_SEQUENCE, true) {
         return Err(OpenSshCertError::InvalidCertificate);
@@ -412,7 +398,13 @@ fn parse_tbs_certificate(tbs_certificate: Tlv<'_>) -> Result<X509KeyAndValidity,
     if !has_tag(validity, CLASS_UNIVERSAL, TAG_SEQUENCE, true) {
         return Err(OpenSshCertError::InvalidCertificate);
     }
-    let (valid_after, valid_before) = parse_validity(validity)?;
+    let (valid_after, not_after) = parse_validity(validity)?;
+    let valid_before = not_after
+        .checked_add(1)
+        .ok_or(OpenSshCertError::InvalidTime)?;
+    if valid_after >= valid_before {
+        return Err(OpenSshCertError::InvalidTime);
+    }
 
     let subject = next_tlv(&mut fields).map_err(|()| OpenSshCertError::InvalidCertificate)?;
     if !has_tag(subject, CLASS_UNIVERSAL, TAG_SEQUENCE, true) {
@@ -527,9 +519,14 @@ fn parse_spki_key(
             return Err(OpenSshCertError::InvalidCertificate);
         }
         let key = bit_string_with_unused_bits(subject_public_key, 0)?;
-        return copy_array::<ED25519_PUBLIC_KEY_LENGTH>(&key)
-            .map(CertifiedPublicKey::Ed25519)
-            .map_err(|()| OpenSshCertError::InvalidCertificate);
+        let bytes = copy_array::<ED25519_PUBLIC_KEY_LENGTH>(key)
+            .map_err(|()| OpenSshCertError::InvalidCertificate)?;
+        let verifying_key =
+            VerifyingKey::from_bytes(&bytes).map_err(|_| OpenSshCertError::InvalidCertificate)?;
+        if verifying_key.is_weak() || verifying_key.to_edwards().compress().to_bytes() != bytes {
+            return Err(OpenSshCertError::InvalidCertificate);
+        }
+        return Ok(CertifiedPublicKey::Ed25519(bytes));
     }
 
     if oid == RSA_OID {
@@ -541,7 +538,7 @@ fn parse_spki_key(
             Some(_) => return Err(OpenSshCertError::InvalidCertificate),
         }
         let rsa_public_key = bit_string_with_unused_bits(subject_public_key, 0)?;
-        let (exponent, modulus) = parse_rsa_public_key(&rsa_public_key)?;
+        let (exponent, modulus) = parse_rsa_public_key(rsa_public_key)?;
         return Ok(CertifiedPublicKey::Rsa { exponent, modulus });
     }
 
@@ -559,7 +556,9 @@ fn parse_spki_key(
         if point.len() != P256_POINT_LENGTH || point.first() != Some(&0x04) {
             return Err(OpenSshCertError::InvalidCertificate);
         }
-        return copy_array::<P256_POINT_LENGTH>(&point)
+        p256::PublicKey::from_sec1_bytes(point)
+            .map_err(|_| OpenSshCertError::InvalidCertificate)?;
+        return copy_array::<P256_POINT_LENGTH>(point)
             .map(CertifiedPublicKey::EcdsaP256)
             .map_err(|()| OpenSshCertError::InvalidCertificate);
     }
@@ -570,17 +569,16 @@ fn parse_spki_key(
 fn bit_string_with_unused_bits(
     bit_string: Tlv<'_>,
     expected_unused_bits: u8,
-) -> Result<Vec<u8>, OpenSshCertError> {
+) -> Result<&[u8], OpenSshCertError> {
     if !has_tag(bit_string, CLASS_UNIVERSAL, TAG_BIT_STRING, false)
         || bit_string.content.first() != Some(&expected_unused_bits)
     {
         return Err(OpenSshCertError::InvalidCertificate);
     }
-    let payload = bit_string
+    bit_string
         .content
         .get(1..)
-        .ok_or(OpenSshCertError::InvalidCertificate)?;
-    Ok(payload.to_vec())
+        .ok_or(OpenSshCertError::InvalidCertificate)
 }
 
 fn parse_rsa_public_key(der: &[u8]) -> Result<(Vec<u8>, Vec<u8>), OpenSshCertError> {
@@ -597,138 +595,127 @@ fn parse_rsa_public_key(der: &[u8]) -> Result<(Vec<u8>, Vec<u8>), OpenSshCertErr
     }
     let modulus = positive_der_integer(modulus)?;
     let exponent = positive_der_integer(exponent)?;
-    Ok((exponent, modulus))
+    // The backend validates actual modulus bits and the odd exponent >= 3.
+    rsa::PublicKey::new_with_size_limits(
+        uint_from_be(modulus).ok_or(OpenSshCertError::InvalidCertificate)?,
+        uint_from_be(exponent).ok_or(OpenSshCertError::InvalidCertificate)?,
+        2048..=16_384,
+    )
+    .map_err(|_| OpenSshCertError::InvalidCertificate)?;
+    Ok((exponent.to_vec(), modulus.to_vec()))
 }
 
-fn positive_der_integer(integer: Tlv<'_>) -> Result<Vec<u8>, OpenSshCertError> {
+fn positive_der_integer(integer: Tlv<'_>) -> Result<&[u8], OpenSshCertError> {
     if !has_tag(integer, CLASS_UNIVERSAL, TAG_INTEGER, false) {
         return Err(OpenSshCertError::InvalidCertificate);
     }
 
     match integer.content.split_first() {
-        Some((0, rest)) if rest.first().is_some_and(|byte| byte & 0x80 != 0) => Ok(rest.to_vec()),
-        Some((first, _)) if *first != 0 && first & 0x80 == 0 => Ok(integer.content.to_vec()),
+        Some((0, rest)) if rest.first().is_some_and(|byte| byte & 0x80 != 0) => Ok(rest),
+        Some((first, _)) if *first != 0 && first & 0x80 == 0 => Ok(integer.content),
         _ => Err(OpenSshCertError::InvalidCertificate),
     }
 }
 
-fn validate_certificate_type(certificate_type: &[u8]) -> Result<(), OpenSshCertError> {
-    if certificate_type == ED25519_CERT_TYPE.as_bytes()
-        || certificate_type == RSA_CERT_TYPE.as_bytes()
-        || certificate_type == P256_CERT_TYPE.as_bytes()
-    {
-        Ok(())
-    } else {
-        Err(OpenSshCertError::UnsupportedAlgorithm)
-    }
-}
-
-fn parse_certificate_key(
-    certificate_type: &[u8],
-    remaining: &mut &[u8],
-) -> Result<CertifiedPublicKey, OpenSshCertError> {
-    if certificate_type == ED25519_CERT_TYPE.as_bytes() {
-        let key = read_ssh_string(remaining)?;
-        return copy_array::<ED25519_PUBLIC_KEY_LENGTH>(key)
+// `blob` was already canonically decoded and validated by `ssh_cert`.
+fn certified_key_from_ssh(blob: &[u8]) -> Result<CertifiedPublicKey, OpenSshCertError> {
+    let mut reader = Reader::new(blob);
+    match reader.read_string()? {
+        b"ssh-ed25519" => copy_array(reader.read_string()?)
             .map(CertifiedPublicKey::Ed25519)
-            .map_err(|()| OpenSshCertError::InvalidSsh);
-    }
-
-    if certificate_type == RSA_CERT_TYPE.as_bytes() {
-        let mut values = *remaining;
-        let exponent = read_ssh_mpint(&mut values)?;
-        let modulus = read_ssh_mpint(&mut values)?;
-        *remaining = values;
-        return Ok(CertifiedPublicKey::Rsa {
-            exponent: exponent.to_vec(),
-            modulus: modulus.to_vec(),
-        });
-    }
-
-    if certificate_type == P256_CERT_TYPE.as_bytes() {
-        let mut values = *remaining;
-        let curve = read_ssh_string(&mut values)?;
-        if curve != P256_KEY_TYPE.as_bytes() {
-            return Err(OpenSshCertError::UnsupportedAlgorithm);
+            .map_err(|()| OpenSshCertError::InvalidSsh),
+        b"ssh-rsa" => Ok(CertifiedPublicKey::Rsa {
+            exponent: reader.read_positive_mpint_magnitude()?.to_vec(),
+            modulus: reader.read_positive_mpint_magnitude()?.to_vec(),
+        }),
+        b"ecdsa-sha2-nistp256" => {
+            reader.read_string()?; // curve name
+            copy_array(reader.read_string()?)
+                .map(CertifiedPublicKey::EcdsaP256)
+                .map_err(|()| OpenSshCertError::InvalidSsh)
         }
-        let point = read_ssh_string(&mut values)?;
-        *remaining = values;
-        if point.len() != P256_POINT_LENGTH || point.first() != Some(&0x04) {
-            return Err(OpenSshCertError::InvalidSsh);
+        _ => Err(OpenSshCertError::UnsupportedAlgorithm),
+    }
+}
+
+fn validate_request(request: &OpenSshCertRequest) -> Result<(), OpenSshCertError> {
+    if request
+        .nonce
+        .as_ref()
+        .is_some_and(|nonce| !(16..=NONCE_MAX_LENGTH).contains(&nonce.len()))
+    {
+        return Err(OpenSshCertError::InvalidCertificate);
+    }
+    if request.principals.len() > MAX_PRINCIPALS
+        || request.critical_options.len() > MAX_OPTIONS
+        || request.extensions.len() > MAX_EXTENSIONS
+    {
+        return Err(OpenSshCertError::LimitExceeded);
+    }
+    for list in [&request.critical_options, &request.extensions] {
+        if list.windows(2).any(|pair| pair[0].0 >= pair[1].0)
+            || list
+                .iter()
+                .any(|(name, _)| name.is_empty() || name.contains('\0'))
+        {
+            return Err(OpenSshCertError::InvalidCertificate);
         }
-        return copy_array::<P256_POINT_LENGTH>(point)
-            .map(CertifiedPublicKey::EcdsaP256)
-            .map_err(|()| OpenSshCertError::InvalidSsh);
     }
-
-    Err(OpenSshCertError::UnsupportedAlgorithm)
+    let (mut source, mut command) = (None, None);
+    for (name, data) in &request.critical_options {
+        let slot = match name.as_str() {
+            ssh_cert::CRITICAL_OPTION_SOURCE_ADDRESS => &mut source,
+            ssh_cert::CRITICAL_OPTION_FORCE_COMMAND => &mut command,
+            _ => continue,
+        };
+        *slot = Some(ssh_cert::parse_nested_option_value(data).map_err(map_certificate_error)?);
+    }
+    ssh_cert::validate_critical_values(source, command, None).map_err(map_certificate_error)
 }
 
-fn parse_principals(encoded: &[u8]) -> Result<Vec<String>, OpenSshCertError> {
-    let mut remaining = encoded;
-    let mut principals = Vec::new();
-    while !remaining.is_empty() {
-        principals.push(read_utf8_string(&mut remaining)?);
-    }
-    Ok(principals)
-}
-
-fn parse_tuples(encoded: &[u8]) -> Result<Vec<(String, Vec<u8>)>, OpenSshCertError> {
-    let mut remaining = encoded;
-    let mut tuples = Vec::new();
-    while !remaining.is_empty() {
-        let name = read_utf8_string(&mut remaining)?;
-        let value = read_ssh_string(&mut remaining)?.to_vec();
-        tuples.push((name, value));
-    }
-    Ok(tuples)
-}
-
-fn parse_signature_key(blob: &[u8]) -> Result<[u8; ED25519_PUBLIC_KEY_LENGTH], OpenSshCertError> {
-    let mut remaining = blob;
-    let algorithm = read_ssh_string(&mut remaining)?;
-    if algorithm != ED25519_KEY_TYPE.as_bytes() {
-        return Err(OpenSshCertError::UnsupportedAlgorithm);
-    }
-    let key = read_ssh_string(&mut remaining)?;
-    if !remaining.is_empty() {
-        return Err(OpenSshCertError::InvalidSsh);
-    }
-    copy_array::<ED25519_PUBLIC_KEY_LENGTH>(key).map_err(|()| OpenSshCertError::InvalidSsh)
-}
-
-fn parse_signature(blob: &[u8]) -> Result<[u8; ED25519_SIGNATURE_LENGTH], OpenSshCertError> {
-    let mut remaining = blob;
-    let algorithm = read_ssh_string(&mut remaining)?;
-    if algorithm != ED25519_KEY_TYPE.as_bytes() {
-        return Err(OpenSshCertError::UnsupportedAlgorithm);
-    }
-    let signature = read_ssh_string(&mut remaining)?;
-    if !remaining.is_empty() {
-        return Err(OpenSshCertError::InvalidSsh);
-    }
-    copy_array::<ED25519_SIGNATURE_LENGTH>(signature).map_err(|()| OpenSshCertError::BadSignature)
-}
-
-fn verify_signature(
-    signature_key: &[u8; ED25519_PUBLIC_KEY_LENGTH],
-    signature_bytes: &[u8; ED25519_SIGNATURE_LENGTH],
-    signed_data: &[u8],
-) -> Result<(), OpenSshCertError> {
-    let verifying_key =
-        VerifyingKey::from_bytes(signature_key).map_err(|_| OpenSshCertError::BadSignature)?;
-    let signature = Signature::from_bytes(signature_bytes);
-    verifying_key
-        .verify_strict(signed_data, &signature)
-        .map_err(|_| OpenSshCertError::BadSignature)
-}
-
-fn encode_signed_data(certificate: &OpenSshCertificate) -> Result<Vec<u8>, OpenSshCertError> {
-    validate_nonce(&certificate.nonce)?;
+fn encode_signed_data(
+    certificate: &X509KeyAndValidity,
+    request: &OpenSshCertRequest,
+    nonce: &[u8],
+    ca_key: &[u8; ED25519_PUBLIC_KEY_LENGTH],
+) -> Result<Vec<u8>, OpenSshCertError> {
     let certificate_type = certificate_type(&certificate.certified_key);
-    let mut output = Vec::new();
+    let payload_lengths = request
+        .principals
+        .iter()
+        .map(|value| value.len().saturating_add(4))
+        .chain(
+            request
+                .critical_options
+                .iter()
+                .chain(&request.extensions)
+                .map(|(name, value)| name.len().saturating_add(value.len()).saturating_add(8)),
+        );
+    let subject_size = match &certificate.certified_key {
+        CertifiedPublicKey::Ed25519(key) => 4 + key.len(),
+        CertifiedPublicKey::Rsa { exponent, modulus } => {
+            let mpint_size = |bytes: &[u8]| 4 + bytes.len() + usize::from(bytes[0] & 0x80 != 0);
+            mpint_size(exponent) + mpint_size(modulus)
+        }
+        CertifiedPublicKey::EcdsaP256(point) => 8 + P256_KEY_TYPE.len() + point.len(),
+    };
+    let ed25519_blob_size = |len| 12 + ED25519_KEY_TYPE.len() + len; // three SSH string headers
+    let fixed = 8 + certificate_type.len() + nonce.len() + subject_size
+        + 12 // serial and role
+        + 20 // key ID, principals, options, extensions and reserved string headers
+        + 16 // validity
+        + ed25519_blob_size(ED25519_PUBLIC_KEY_LENGTH)
+        + ed25519_blob_size(ED25519_SIGNATURE_LENGTH);
+    let capacity = payload_lengths.fold(
+        fixed.saturating_add(request.key_id.len()),
+        usize::saturating_add,
+    );
+    if capacity > MAX_CERTIFICATE_BYTES {
+        return Err(OpenSshCertError::LimitExceeded);
+    }
+    let mut output = Vec::with_capacity(capacity);
     write_ssh_string(&mut output, certificate_type.as_bytes())?;
-    write_ssh_string(&mut output, &certificate.nonce)?;
+    write_ssh_string(&mut output, nonce)?;
 
     match &certificate.certified_key {
         CertifiedPublicKey::Ed25519(key) => write_ssh_string(&mut output, key)?,
@@ -741,25 +728,25 @@ fn encode_signed_data(certificate: &OpenSshCertificate) -> Result<Vec<u8>, OpenS
             write_ssh_string(&mut output, point)?;
         }
     }
-    output.extend_from_slice(&certificate.serial.to_be_bytes());
-    output.extend_from_slice(&(certificate.kind as u32).to_be_bytes());
-    write_ssh_string(&mut output, certificate.key_id.as_bytes())?;
+    output.extend_from_slice(&request.serial.to_be_bytes());
+    output.extend_from_slice(&request.kind.as_u32().to_be_bytes());
+    write_ssh_string(&mut output, request.key_id.as_bytes())?;
 
     let mut principals = Vec::new();
-    for principal in &certificate.principals {
+    for principal in &request.principals {
         write_ssh_string(&mut principals, principal.as_bytes())?;
     }
     write_ssh_string(&mut output, &principals)?;
     output.extend_from_slice(&certificate.valid_after.to_be_bytes());
     output.extend_from_slice(&certificate.valid_before.to_be_bytes());
 
-    let critical_options = encode_tuples(&certificate.critical_options)?;
+    let critical_options = encode_tuples(&request.critical_options)?;
     write_ssh_string(&mut output, &critical_options)?;
-    let extensions = encode_tuples(&certificate.extensions)?;
+    let extensions = encode_tuples(&request.extensions)?;
     write_ssh_string(&mut output, &extensions)?;
     write_ssh_string(&mut output, &[])?;
 
-    let signature_key = build_ed25519_key_blob(&certificate.signature_key)?;
+    let signature_key = build_ed25519_key_blob(ca_key)?;
     write_ssh_string(&mut output, &signature_key)?;
     Ok(output)
 }
@@ -799,13 +786,7 @@ fn build_signature_blob(
     Ok(blob)
 }
 
-fn build_subject_public_key_info(key: &CertifiedPublicKey) -> Result<Vec<u8>, OpenSshCertError> {
-    if let CertifiedPublicKey::Rsa { exponent, modulus } = key
-        && (exponent.first().is_none_or(|&byte| byte == 0)
-            || modulus.first().is_none_or(|&byte| byte == 0))
-    {
-        return Err(OpenSshCertError::InvalidCertificate);
-    }
+fn build_subject_public_key_info(key: &CertifiedPublicKey) -> Vec<u8> {
     let mut out = Vec::new();
     write_sequence(&mut out, |out| match key {
         CertifiedPublicKey::Ed25519(public_key) => {
@@ -832,67 +813,24 @@ fn build_subject_public_key_info(key: &CertifiedPublicKey) -> Result<Vec<u8>, Op
             write_bit_string(out, point);
         }
     });
-    Ok(out)
-}
-
-fn validate_nonce(nonce: &[u8]) -> Result<(), OpenSshCertError> {
-    if nonce.is_empty() || nonce.len() > NONCE_MAX_LENGTH {
-        return Err(OpenSshCertError::InvalidCertificate);
-    }
-    Ok(())
+    out
 }
 
 fn write_ssh_string(output: &mut Vec<u8>, value: &[u8]) -> Result<(), OpenSshCertError> {
-    let length = u32::try_from(value.len()).map_err(|_| OpenSshCertError::InvalidSsh)?;
-    output.extend_from_slice(&length.to_be_bytes());
-    output.extend_from_slice(value);
-    Ok(())
+    Ok(write_string(output, value)?)
 }
 
 fn write_ssh_mpint(output: &mut Vec<u8>, value: &[u8]) -> Result<(), OpenSshCertError> {
     write_positive_mpint(output, value).map_err(|_| OpenSshCertError::InvalidCertificate)
 }
 
-fn read_ssh_string<'a>(remaining: &mut &'a [u8]) -> Result<&'a [u8], OpenSshCertError> {
-    let input = *remaining;
-    let length_bytes = input.get(..4).ok_or(OpenSshCertError::InvalidSsh)?;
-    let length = u32::from_be_bytes(
-        copy_array::<4>(length_bytes).map_err(|()| OpenSshCertError::InvalidSsh)?,
-    );
-    let length = usize::try_from(length).map_err(|_| OpenSshCertError::InvalidSsh)?;
-    let end = 4usize
-        .checked_add(length)
-        .ok_or(OpenSshCertError::InvalidSsh)?;
-    if end > input.len() {
-        return Err(OpenSshCertError::InvalidSsh);
+impl From<WireError> for OpenSshCertError {
+    fn from(error: WireError) -> Self {
+        match error {
+            WireError::LimitExceeded => Self::LimitExceeded,
+            _ => Self::InvalidSsh,
+        }
     }
-    let value = input.get(4..end).ok_or(OpenSshCertError::InvalidSsh)?;
-    *remaining = input.get(end..).ok_or(OpenSshCertError::InvalidSsh)?;
-    Ok(value)
-}
-
-fn read_ssh_mpint<'a>(remaining: &mut &'a [u8]) -> Result<&'a [u8], OpenSshCertError> {
-    positive_mpint_magnitude(read_ssh_string(remaining)?).map_err(|_| OpenSshCertError::InvalidSsh)
-}
-
-fn read_u32(remaining: &mut &[u8]) -> Result<u32, OpenSshCertError> {
-    let bytes = remaining.get(..4).ok_or(OpenSshCertError::InvalidSsh)?;
-    *remaining = remaining.get(4..).ok_or(OpenSshCertError::InvalidSsh)?;
-    let bytes = copy_array::<4>(bytes).map_err(|()| OpenSshCertError::InvalidSsh)?;
-    Ok(u32::from_be_bytes(bytes))
-}
-
-fn read_u64(remaining: &mut &[u8]) -> Result<u64, OpenSshCertError> {
-    let bytes = remaining.get(..8).ok_or(OpenSshCertError::InvalidSsh)?;
-    *remaining = remaining.get(8..).ok_or(OpenSshCertError::InvalidSsh)?;
-    let bytes = copy_array::<8>(bytes).map_err(|()| OpenSshCertError::InvalidSsh)?;
-    Ok(u64::from_be_bytes(bytes))
-}
-
-fn read_utf8_string(remaining: &mut &[u8]) -> Result<String, OpenSshCertError> {
-    let value = read_ssh_string(remaining)?;
-    let value = std::str::from_utf8(value).map_err(|_| OpenSshCertError::InvalidSsh)?;
-    Ok(value.to_owned())
 }
 
 fn copy_array<const N: usize>(bytes: &[u8]) -> Result<[u8; N], ()> {
@@ -907,7 +845,7 @@ fn copy_array<const N: usize>(bytes: &[u8]) -> Result<[u8; N], ()> {
 enum ValidityField {
     /// `notBefore`, the inclusive start of the validity interval.
     NotBefore,
-    /// `notAfter`, the exclusive end of the validity interval.
+    /// `notAfter`, the inclusive end of the X.509 validity interval.
     NotAfter,
 }
 
@@ -1133,10 +1071,11 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        CLASS_UNIVERSAL, CertifiedPublicKey, ED25519_ALGORITHM_IDENTIFIER, OpenSshCertKind,
-        OpenSshCertRequest, TAG_GENERALIZED_TIME, TAG_INTEGER, TAG_SEQUENCE, TAG_UTC_TIME,
-        TimeError, TimeFault, Tlv, ValidityField, openssh_certificate_to_x509_identity, parse,
-        parse_time_number, parse_validity, parse_x509_time, to_wire, x509_to_openssh_certificate,
+        CLASS_UNIVERSAL, CertifiedPublicKey, ED25519_ALGORITHM_IDENTIFIER, OpenSshCertRequest,
+        OpenSshCertificateKind, TAG_GENERALIZED_TIME, TAG_INTEGER, TAG_SEQUENCE, TAG_UTC_TIME,
+        TimeError, TimeFault, Tlv, ValidityField, parse_time_number, parse_untrusted_embedded_key,
+        parse_validity, parse_x509_time, to_wire, untrusted_openssh_certificate_to_x509_identity,
+        x509_to_openssh_certificate,
     };
     use ed25519_dalek::{Signer, SigningKey};
 
@@ -1231,22 +1170,24 @@ mod tests {
     #[test]
     fn parses_and_round_trips_csharp_host_certificate() {
         let blob = build_host_certificate();
-        let certificate = parse(&blob).expect("the host certificate should parse");
+        let certificate =
+            parse_untrusted_embedded_key(&blob).expect("the host certificate should parse");
         let subject_seed = seed_range(32);
         let subject_key = SigningKey::from_bytes(&subject_seed)
             .verifying_key()
             .to_bytes();
 
-        assert_eq!(certificate.principals, ["server.example".to_owned()]);
-        assert_eq!(certificate.serial, 1);
-        assert_eq!(certificate.kind, OpenSshCertKind::Host);
-        assert_eq!(certificate.valid_after, 0);
-        assert_eq!(certificate.valid_before, u64::MAX);
+        let fields = certificate.certificate();
+        assert_eq!(fields.principals(), ["server.example".to_owned()]);
+        assert_eq!(fields.serial(), 1);
+        assert_eq!(fields.certificate_type(), OpenSshCertificateKind::Host);
+        assert_eq!(fields.valid_after(), 0);
+        assert_eq!(fields.valid_before(), u64::MAX);
         assert_eq!(
             certificate.certified_key,
             CertifiedPublicKey::Ed25519(subject_key)
         );
-        assert_eq!(to_wire(&certificate).expect("wire round trip"), blob);
+        assert_eq!(to_wire(&certificate), blob);
     }
 
     #[test]
@@ -1258,29 +1199,31 @@ mod tests {
             .to_bytes();
         let der_certificate = ed25519_certificate(&subject_key, b"700101000000Z", b"700101000005Z");
         let request = OpenSshCertRequest {
-            kind: OpenSshCertKind::Host,
+            kind: OpenSshCertificateKind::Host,
             serial: 7,
             key_id: "host".to_owned(),
             principals: vec!["server.example".to_owned()],
-            nonce: vec![9, 9],
+            nonce: Some(vec![9; 16]),
             critical_options: Vec::new(),
             extensions: Vec::new(),
         };
 
         let blob = x509_to_openssh_certificate(&der_certificate, &request, &ca_seed)
             .expect("X.509 conversion");
-        let certificate = parse(&blob).expect("converted certificate should parse");
+        let certificate =
+            parse_untrusted_embedded_key(&blob).expect("converted certificate should parse");
         assert_eq!(
             certificate.certified_key,
             CertifiedPublicKey::Ed25519(subject_key)
         );
-        assert_eq!(certificate.serial, 7);
-        assert_eq!(certificate.valid_after, 0);
-        assert_eq!(certificate.valid_before, 5);
-        assert_eq!(certificate.principals, ["server.example".to_owned()]);
+        let fields = certificate.certificate();
+        assert_eq!(fields.serial(), 7);
+        assert_eq!(fields.valid_after(), 0);
+        assert_eq!(fields.valid_before(), 6);
+        assert_eq!(fields.principals(), ["server.example".to_owned()]);
 
-        let identity =
-            openssh_certificate_to_x509_identity(&blob).expect("X.509 identity conversion");
+        let identity = untrusted_openssh_certificate_to_x509_identity(&blob)
+            .expect("X.509 identity conversion");
         let mut expected_spki_content = ED25519_ALGORITHM_IDENTIFIER.to_vec();
         let mut bit_string_content = vec![0];
         bit_string_content.extend_from_slice(&subject_key);
@@ -1288,7 +1231,7 @@ mod tests {
         let expected_spki = der(0x30, &expected_spki_content);
         assert_eq!(identity.subject_public_key_info, expected_spki);
         assert_eq!(identity.valid_after, 0);
-        assert_eq!(identity.valid_before, 5);
+        assert_eq!(identity.valid_before, 6);
     }
 
     #[test]
@@ -1297,7 +1240,7 @@ mod tests {
         let last = blob.last_mut().expect("certificate has a signature byte");
         *last ^= 1;
         assert!(matches!(
-            parse(&blob),
+            parse_untrusted_embedded_key(&blob),
             Err(super::OpenSshCertError::BadSignature)
         ));
     }

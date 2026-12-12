@@ -1,17 +1,19 @@
 use std::{fmt, sync::Arc};
 
+#[cfg(feature = "pki")]
 use p256::elliptic_curve::rand_core::{TryCryptoRng, TryRng};
-use rsa::pkcs1::EncodeRsaPrivateKey as _;
-use rsa::pkcs8::{
+#[cfg(feature = "pki")]
+use p256::pkcs8::{
     DecodePrivateKey as _, EncodePrivateKey as _, EncodePublicKey as _, PrivateKeyInfoRef,
 };
-use rsa::signature::{
-    Signer as _,
-    hazmat::{PrehashSigner as _, PrehashVerifier as _},
-};
+use rsa::signature::hazmat::PrehashVerifier as _;
+#[cfg(feature = "pki")]
+use rsa::signature::{Signer as _, hazmat::PrehashSigner as _};
 use rsa::traits::PublicKeyParts as _;
 use sha2::{Digest, Sha256, Sha384, Sha512};
+#[cfg(feature = "pki")]
 use subtle::ConstantTimeEq as _;
+#[cfg(feature = "pki")]
 use zeroize::{ZeroizeOnDrop, Zeroizing};
 
 use super::{
@@ -21,10 +23,17 @@ use super::{
 };
 use crate::der::{
     EC_OID, ED25519_OID, P256_CURVE_OID, P384_CURVE_OID, P521_CURVE_OID, RSA_OID, has_tag,
-    parse_algorithm_identifier, write_bit_string, write_constructed, write_integer_unsigned,
-    write_octet_string, write_octet_string_with, write_oid, write_sequence,
+    parse_algorithm_identifier,
 };
+#[cfg(feature = "pki")]
+use crate::der::{
+    write_bit_string, write_constructed, write_integer_unsigned, write_octet_string,
+    write_octet_string_with, write_oid, write_sequence,
+};
+#[cfg(feature = "pem")]
 use crate::pem;
+#[cfg(feature = "pki")]
+use crate::rsa_components;
 
 const MIN_RSA_BITS: usize = 2048;
 const MAX_RSA_BITS: usize = 16_384;
@@ -48,8 +57,10 @@ pub enum KeyAlgorithm {
     },
 }
 
+#[cfg(feature = "pki")]
 struct OsRng;
 
+#[cfg(feature = "pki")]
 impl TryRng for OsRng {
     type Error = BuilderError;
 
@@ -70,10 +81,12 @@ impl TryRng for OsRng {
     }
 }
 
+#[cfg(feature = "pki")]
 impl TryCryptoRng for OsRng {}
 
+#[cfg(feature = "pki")]
 #[derive(ZeroizeOnDrop)]
-enum PrivateMaterial {
+pub(crate) enum PrivateMaterial {
     Ed25519(ed25519_dalek::SigningKey),
     P256(p256::ecdsa::SigningKey),
     P384(p384::ecdsa::SigningKey),
@@ -81,6 +94,7 @@ enum PrivateMaterial {
     Rsa(rsa::PrivateKey),
 }
 
+#[cfg(feature = "pki")]
 /// Caller-owned signing key. Backend secret material is wiped on drop.
 ///
 /// It is not cloneable or comparable. Unencrypted PKCS#8 export is explicit;
@@ -92,12 +106,14 @@ pub struct PrivateKey {
     public: PublicKey,
 }
 
+#[cfg(feature = "pki")]
 impl fmt::Debug for PrivateKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("PrivateKey([REDACTED])")
     }
 }
 
+#[cfg(feature = "pki")]
 impl PrivateKey {
     /// Generates a key with system randomness.
     ///
@@ -221,7 +237,13 @@ impl PrivateKey {
                 inner_public = public;
                 material
             }
-            RSA_OID => PrivateMaterial::Rsa(import_rsa(der, info.private_key.as_bytes())?),
+            RSA_OID => {
+                if info.algorithm.parameters_any().ok() != Some(p256::pkcs8::der::asn1::Null.into())
+                {
+                    return Err(BuilderError::InvalidKey);
+                }
+                PrivateMaterial::Rsa(import_rsa(info.private_key.as_bytes())?)
+            }
             _ => return Err(BuilderError::UnsupportedAlgorithm),
         };
         let outer_public = info
@@ -241,11 +263,17 @@ impl PrivateKey {
     ///
     /// # Errors
     /// Rejects invalid framing or any key rejected by [`Self::from_pkcs8_der`].
+    #[cfg(feature = "pem")]
     pub fn from_pkcs8_pem(pem: &str) -> Result<Self, BuilderError> {
         Self::from_pkcs8_der(&pem::decode_der_zeroizing(pem, "PRIVATE KEY")?)
     }
 
-    fn from_material(material: PrivateMaterial) -> Result<Self, BuilderError> {
+    #[cfg(feature = "ssh-keypair")]
+    pub(crate) fn from_rsa_pkcs1_der(der: &[u8]) -> Result<Self, BuilderError> {
+        Self::from_material(PrivateMaterial::Rsa(import_rsa(der)?))
+    }
+
+    pub(crate) fn from_material(material: PrivateMaterial) -> Result<Self, BuilderError> {
         let (public, spki) = match &material {
             PrivateMaterial::Ed25519(key) => {
                 let public = key.verifying_key();
@@ -265,7 +293,7 @@ impl PrivateKey {
             }
             PrivateMaterial::Rsa(key) => {
                 let public = key.to_public_key();
-                let spki = public.to_public_key_der();
+                let spki = rsa_components::encode_spki(&public);
                 (PublicMaterial::Rsa(public), spki)
             }
         };
@@ -329,7 +357,11 @@ impl PrivateKey {
                     key.verifying_key().to_sec1_point(false).as_bytes(),
                 ));
             }
-            PrivateMaterial::Rsa(key) => key.to_pkcs8_der(),
+            PrivateMaterial::Rsa(key) => {
+                return Ok(rsa_components::encode_pkcs8(key)
+                    .map_err(|_| BuilderError::Encoding)?
+                    .to_bytes());
+            }
         };
         Ok(doc.map_err(|_| BuilderError::Encoding)?.to_bytes())
     }
@@ -338,6 +370,7 @@ impl PrivateKey {
     ///
     /// # Errors
     /// Returns an encoding error if the key cannot be exported.
+    #[cfg(feature = "pem")]
     pub fn to_pkcs8_pem(&self) -> Result<Zeroizing<String>, BuilderError> {
         Ok(pem::encode_zeroizing("PRIVATE KEY", &self.to_pkcs8_der()?)?)
     }
@@ -423,7 +456,8 @@ impl PartialEq for PublicKey {
 impl Eq for PublicKey {}
 
 impl PublicKey {
-    fn matches_payload(&self, bytes: &[u8]) -> Result<bool, BuilderError> {
+    #[cfg(feature = "pki")]
+    pub(crate) fn matches_payload(&self, bytes: &[u8]) -> Result<bool, BuilderError> {
         let (_, _, original) = spki_fields(self.as_spki_der())?;
         if original == bytes {
             return Ok(true);
@@ -484,10 +518,12 @@ impl PublicKey {
     ///
     /// # Errors
     /// Rejects invalid framing or an invalid or unsupported public key.
+    #[cfg(feature = "pem")]
     pub fn from_spki_pem(pem: &str) -> Result<Self, BuilderError> {
         Self::from_spki_der(&pem::decode_der(pem, "PUBLIC KEY")?)
     }
 
+    #[cfg(feature = "pki")]
     fn from_material(material: PublicMaterial, der: Vec<u8>) -> Result<Self, BuilderError> {
         let (_, _, bits) = spki_fields(&der)?;
         let key_identifier = key_identifier(bits);
@@ -516,6 +552,7 @@ impl PublicKey {
     ///
     /// # Errors
     /// Returns an error if the PEM encoder rejects the payload.
+    #[cfg(feature = "pem")]
     pub fn to_spki_pem(&self) -> Result<String, BuilderError> {
         Ok(pem::encode("PUBLIC KEY", self.as_spki_der())?)
     }
@@ -625,6 +662,7 @@ fn spki_fields(der: &[u8]) -> Result<SpkiFields<'_>, BuilderError> {
     parse().map_err(|_| BuilderError::InvalidKey)
 }
 
+#[cfg(feature = "pki")]
 fn import_ec<'a>(
     curve: &[u8],
     der: &'a [u8],
@@ -672,6 +710,7 @@ fn import_ec<'a>(
     Ok((material, public))
 }
 
+#[cfg(feature = "pki")]
 fn export_ec(curve: &[u8], secret: &[u8], public: &[u8]) -> Zeroizing<Vec<u8>> {
     // The largest supported encoding (P-521, uncompressed public point)
     // uses fewer than 256 bytes. Reserve before copying the scalar.
@@ -752,7 +791,8 @@ fn parse_rsa_public(der: &[u8]) -> Result<rsa::PublicKey, BuilderError> {
     .map_err(|_| BuilderError::InvalidKey)
 }
 
-fn import_rsa(pkcs8: &[u8], pkcs1: &[u8]) -> Result<rsa::PrivateKey, BuilderError> {
+#[cfg(feature = "pki")]
+fn import_rsa(pkcs1: &[u8]) -> Result<rsa::PrivateKey, BuilderError> {
     let mut fields = wire::document(pkcs1)
         .map_err(|_| BuilderError::InvalidKey)?
         .content;
@@ -760,26 +800,23 @@ fn import_rsa(pkcs8: &[u8], pkcs1: &[u8]) -> Result<rsa::PrivateKey, BuilderErro
     if version.content != [0] {
         return Err(BuilderError::InvalidKey);
     }
-    let (_, bits) = rsa_modulus(&mut fields)?;
-    rsa_exponent(&mut fields)?;
-    for width in [
-        bits,
-        bits.div_ceil(2),
-        bits.div_ceil(2),
-        bits.div_ceil(2),
-        bits.div_ceil(2),
-        bits.div_ceil(2),
-    ] {
+    let (modulus, bits) = rsa_modulus(&mut fields)?;
+    let exponent = rsa_exponent(&mut fields)?;
+    let d = rsa_integer(&mut fields)?;
+    let p = rsa_integer(&mut fields)?;
+    let q = rsa_integer(&mut fields)?;
+    for _ in 0..3 {
         let component = rsa_integer(&mut fields)?;
-        if component.len() * 8 - component[0].leading_zeros() as usize > width {
+        if rsa_components::magnitude_bits(component) > bits.div_ceil(2) {
             return Err(BuilderError::InvalidKey);
         }
     }
     wire::finish(fields).map_err(|_| BuilderError::InvalidKey)?;
-    let key = rsa::PrivateKey::from_pkcs8_der(pkcs8).map_err(|_| BuilderError::InvalidKey)?;
+    let key = rsa_components::two_prime_key(modulus, exponent, d, p, q)
+        .ok_or(BuilderError::InvalidKey)?;
     // The backend recomputes the CRT tuple. Reject (rather than silently repair)
     // inconsistent encoded components. The SecretDocument wipes on drop.
-    let canonical = key.to_pkcs1_der().map_err(|_| BuilderError::InvalidKey)?;
+    let canonical = rsa_components::encode_pkcs1(&key).map_err(|_| BuilderError::InvalidKey)?;
     if !bool::from(canonical.as_bytes().ct_eq(pkcs1)) {
         return Err(BuilderError::InvalidKey);
     }
@@ -819,6 +856,7 @@ macro_rules! with_rsa_padding {
     }};
 }
 
+#[cfg(feature = "pki")]
 fn sign_rsa(key: &rsa::PrivateKey, kind: Kind, message: &[u8]) -> Result<Vec<u8>, BuilderError> {
     with_rsa_padding!(kind, message, |padding, digest| key
         .sign_with_rng(&mut OsRng, padding, &digest))

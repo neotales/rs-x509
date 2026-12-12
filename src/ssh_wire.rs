@@ -8,6 +8,13 @@ use std::fmt;
 /// A wire-format failure that contains no certificate bytes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
+#[cfg_attr(
+    not(any(feature = "openssh-cert", feature = "ssh-x509")),
+    expect(
+        unreachable_pub,
+        reason = "the SSH key-pair importer uses this error only internally"
+    )
+)]
 pub enum WireError {
     /// The input ended before a complete value could be read.
     Truncated,
@@ -44,6 +51,7 @@ impl<'a> Reader<'a> {
         Self { input, position: 0 }
     }
 
+    #[cfg(feature = "openssh-cert")]
     pub(crate) const fn position(&self) -> usize {
         self.position
     }
@@ -57,35 +65,43 @@ impl<'a> Reader<'a> {
         Ok(u32::from_be_bytes(bytes))
     }
 
+    #[cfg(feature = "openssh-cert")]
     pub(crate) fn read_uint64(&mut self) -> Result<u64, WireError> {
         let bytes: [u8; 8] = self.take(8)?.try_into().map_err(|_| WireError::Truncated)?;
         Ok(u64::from_be_bytes(bytes))
     }
 
     pub(crate) fn read_string(&mut self) -> Result<&'a [u8], WireError> {
+        self.read_string_bounded(STRING_LIMIT)
+    }
+
+    pub(crate) fn read_string_bounded(&mut self, max: usize) -> Result<&'a [u8], WireError> {
         let length = self.read_uint32()?;
         let length = usize::try_from(length).map_err(|_| WireError::LimitExceeded)?;
-        if length > STRING_LIMIT {
+        if length > max {
             return Err(WireError::LimitExceeded);
         }
         self.take(length)
     }
 
+    #[cfg(feature = "openssh-cert")]
     pub(crate) fn read_string_bytes(&mut self) -> Result<Vec<u8>, WireError> {
         Ok(self.read_string()?.to_vec())
     }
 
+    #[cfg(any(test, feature = "openssh-cert", feature = "ssh-keypair"))]
     pub(crate) fn read_mpint(&mut self) -> Result<&'a [u8], WireError> {
         let value = self.read_string()?;
         validate_mpint(value)?;
         Ok(value)
     }
 
+    #[cfg(any(test, feature = "openssh-cert", feature = "ssh-keypair"))]
     pub(crate) fn read_positive_mpint_magnitude(&mut self) -> Result<&'a [u8], WireError> {
         positive_magnitude(self.read_mpint()?)
     }
 
-    fn take(&mut self, length: usize) -> Result<&'a [u8], WireError> {
+    pub(crate) fn take(&mut self, length: usize) -> Result<&'a [u8], WireError> {
         let end = self
             .position
             .checked_add(length)
@@ -97,28 +113,51 @@ impl<'a> Reader<'a> {
         self.position = end;
         Ok(bytes)
     }
+
+    #[cfg(feature = "ssh-keypair")]
+    pub(crate) fn remaining(&self) -> &'a [u8] {
+        &self.input[self.position..]
+    }
 }
 
+#[cfg(any(test, feature = "openssh-cert", feature = "ssh-x509"))]
 pub(crate) struct Writer {
     bytes: Vec<u8>,
 }
 
+#[cfg(any(test, feature = "openssh-cert", feature = "ssh-x509"))]
 impl Writer {
+    #[cfg(any(test, feature = "openssh-cert"))]
     pub(crate) const fn new() -> Self {
         Self { bytes: Vec::new() }
     }
 
-    pub(crate) fn write_string(&mut self, value: impl AsRef<[u8]>) -> Result<(), WireError> {
-        let bytes = value.as_ref();
-        if bytes.len() > STRING_LIMIT {
-            return Err(WireError::LimitExceeded);
+    #[cfg(feature = "ssh-x509")]
+    pub(crate) fn with_capacity(capacity: usize) -> Self {
+        Self {
+            bytes: Vec::with_capacity(capacity),
         }
-        let length = u32::try_from(bytes.len()).map_err(|_| WireError::LimitExceeded)?;
-        self.bytes.extend_from_slice(&length.to_be_bytes());
-        self.bytes.extend_from_slice(bytes);
-        Ok(())
     }
 
+    #[cfg(feature = "ssh-x509")]
+    pub(crate) fn write_uint32(&mut self, value: u32) {
+        self.bytes.extend_from_slice(&value.to_be_bytes());
+    }
+
+    #[cfg(feature = "ssh-x509")]
+    pub(crate) fn write_string_bounded(
+        &mut self,
+        value: &[u8],
+        max: usize,
+    ) -> Result<(), WireError> {
+        write_string_bounded(&mut self.bytes, value, max)
+    }
+
+    pub(crate) fn write_string(&mut self, value: impl AsRef<[u8]>) -> Result<(), WireError> {
+        write_string(&mut self.bytes, value.as_ref())
+    }
+
+    #[cfg(feature = "openssh-cert")]
     pub(crate) fn write_positive_mpint(&mut self, value: &[u8]) -> Result<(), WireError> {
         write_positive_mpint(&mut self.bytes, value)
     }
@@ -128,6 +167,23 @@ impl Writer {
     }
 }
 
+#[cfg(any(test, feature = "openssh-cert", feature = "ssh-x509"))]
+pub(crate) fn write_string(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), WireError> {
+    write_string_bounded(out, bytes, STRING_LIMIT)
+}
+
+#[cfg(any(test, feature = "openssh-cert", feature = "ssh-x509"))]
+fn write_string_bounded(out: &mut Vec<u8>, bytes: &[u8], max: usize) -> Result<(), WireError> {
+    if bytes.len() > max {
+        return Err(WireError::LimitExceeded);
+    }
+    let length = u32::try_from(bytes.len()).map_err(|_| WireError::LimitExceeded)?;
+    out.extend_from_slice(&length.to_be_bytes());
+    out.extend_from_slice(bytes);
+    Ok(())
+}
+
+#[cfg(any(test, feature = "openssh-cert"))]
 pub(crate) fn write_positive_mpint(out: &mut Vec<u8>, magnitude: &[u8]) -> Result<(), WireError> {
     let first = magnitude
         .iter()
@@ -141,6 +197,7 @@ pub(crate) fn write_positive_mpint(out: &mut Vec<u8>, magnitude: &[u8]) -> Resul
     }
 }
 
+#[cfg(any(test, feature = "openssh-cert"))]
 fn write_mpint(out: &mut Vec<u8>, mut signed: &[u8]) -> Result<(), WireError> {
     while let [first, next, ..] = signed {
         if (*first == 0 && next & 0x80 == 0) || (*first == 0xff && next & 0x80 != 0) {
@@ -155,6 +212,7 @@ fn write_mpint(out: &mut Vec<u8>, mut signed: &[u8]) -> Result<(), WireError> {
     write_mpint_parts(out, false, signed)
 }
 
+#[cfg(any(test, feature = "openssh-cert"))]
 fn write_mpint_parts(out: &mut Vec<u8>, pad: bool, magnitude: &[u8]) -> Result<(), WireError> {
     let len = magnitude.len() + usize::from(pad);
     if len > STRING_LIMIT {
@@ -169,12 +227,8 @@ fn write_mpint_parts(out: &mut Vec<u8>, pad: bool, magnitude: &[u8]) -> Result<(
     Ok(())
 }
 
-pub(crate) fn positive_mpint_magnitude(encoded: &[u8]) -> Result<&[u8], WireError> {
-    validate_mpint(encoded)?;
-    positive_magnitude(encoded)
-}
-
 // Only called with an already validated signed encoding.
+#[cfg(any(test, feature = "openssh-cert", feature = "ssh-keypair"))]
 fn positive_magnitude(encoded: &[u8]) -> Result<&[u8], WireError> {
     match encoded {
         [0, magnitude @ ..] => Ok(magnitude),
@@ -183,6 +237,7 @@ fn positive_magnitude(encoded: &[u8]) -> Result<&[u8], WireError> {
     }
 }
 
+#[cfg(any(test, feature = "openssh-cert", feature = "ssh-keypair"))]
 fn validate_mpint(value: &[u8]) -> Result<(), WireError> {
     match value {
         [0] => Err(WireError::InvalidMpint),

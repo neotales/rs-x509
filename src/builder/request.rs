@@ -1,21 +1,23 @@
 use std::{fmt, ops::Range};
 
 use super::{
-    BuilderError, DistinguishedName, ExtendedKeyUsage, KeyAlgorithm, KeyUsage, ParsedExtension,
-    PrivateKey, PublicKey, SignatureScheme, SubjectAltName,
-    certificate::validate_spki_structure,
-    extensions::{ExtensionIndex, RequestedExtensions},
-    name, wire,
+    BuilderError, DistinguishedName, ExtendedKeyUsage, KeyUsage, ParsedExtension, PublicKey,
+    SignatureScheme, SubjectAltName, certificate::validate_spki_structure,
+    extensions::ExtensionIndex, name, wire,
 };
-use crate::der::{
-    DerError, EXTENSION_REQUEST_OID, write_constructed, write_integer_unsigned, write_oid,
-    write_sequence, write_tlv,
-};
+#[cfg(feature = "pki")]
+use super::{KeyAlgorithm, PrivateKey, extensions::RequestedExtensions};
+use crate::der::{DerError, EXTENSION_REQUEST_OID};
+#[cfg(feature = "pki")]
+use crate::der::{write_constructed, write_integer_unsigned, write_oid, write_sequence, write_tlv};
+#[cfg(feature = "pem")]
 use crate::pem;
 
+#[cfg(feature = "pem")]
 const LABEL: &str = "CERTIFICATE REQUEST";
 const CHALLENGE_PASSWORD: &[u8] = b"\x2a\x86\x48\x86\xf7\x0d\x01\x09\x07";
 
+#[cfg(feature = "pki")]
 /// Profile for a PKCS#10 request, separate from any CA-approved certificate profile.
 #[derive(Debug)]
 pub struct RequestBuilder {
@@ -24,6 +26,7 @@ pub struct RequestBuilder {
     scheme: Option<SignatureScheme>,
 }
 
+#[cfg(feature = "pki")]
 impl RequestBuilder {
     /// Creates a request profile with the given subject and no extensions.
     #[must_use]
@@ -196,6 +199,7 @@ impl CertificateRequest {
         })
     }
 
+    #[cfg(any(feature = "pki", feature = "pem"))]
     fn from_owned_der(der: Vec<u8>) -> Result<Self, BuilderError> {
         let index = RequestIndex::parse(&der).map_err(|_| BuilderError::InvalidRequest)?;
         Ok(Self { der, index })
@@ -205,6 +209,7 @@ impl CertificateRequest {
     ///
     /// # Errors
     /// Rejects invalid framing or any request rejected by [`Self::from_der`].
+    #[cfg(feature = "pem")]
     pub fn from_pem(pem: &str) -> Result<Self, BuilderError> {
         Self::from_owned_der(pem::decode_der(pem, LABEL)?)
     }
@@ -225,6 +230,7 @@ impl CertificateRequest {
     ///
     /// # Errors
     /// Returns an error if the PEM encoder rejects the payload.
+    #[cfg(feature = "pem")]
     pub fn to_pem(&self) -> Result<String, BuilderError> {
         Ok(pem::encode(LABEL, &self.der)?)
     }

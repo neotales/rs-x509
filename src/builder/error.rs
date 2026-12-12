@@ -1,5 +1,6 @@
 use std::{error::Error, fmt};
 
+#[cfg(feature = "pem")]
 use crate::pem::PemError;
 
 /// A PKI input, policy, encoding, or cryptographic operation failed.
@@ -68,6 +69,7 @@ pub enum BuilderError {
     Entropy,
     /// A cryptographic backend could not encode an artifact.
     Encoding,
+    #[cfg(feature = "pem")]
     /// PEM framing, structural DER, or size checks failed.
     Pem(PemError),
 }
@@ -122,12 +124,14 @@ impl fmt::Display for BuilderError {
             Self::EmptyChain => "certificate chain must contain at least one certificate",
             Self::Entropy => "operating-system entropy unavailable",
             Self::Encoding => "artifact encoding failed",
+            #[cfg(feature = "pem")]
             Self::Pem(error) => return write!(f, "PEM: {error}"),
         })
     }
 }
 
 impl Error for BuilderError {
+    #[cfg(feature = "pem")]
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Pem(error) => Some(error),
@@ -136,6 +140,7 @@ impl Error for BuilderError {
     }
 }
 
+#[cfg(feature = "pem")]
 impl From<PemError> for BuilderError {
     fn from(error: PemError) -> Self {
         Self::Pem(error)

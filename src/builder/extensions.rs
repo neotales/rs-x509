@@ -1,19 +1,29 @@
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     ops::{BitAnd, BitOr, BitOrAssign, Range},
 };
 
-use super::{BuilderError, KeyAlgorithm, name, wire};
+#[cfg(feature = "pki")]
+use super::{BuilderError, KeyAlgorithm};
+use super::{name, wire};
 use crate::der::{
-    AIA_OID, AKI_OID, BASIC_CONSTRAINTS_OID, CERTIFICATE_POLICIES_OID, CRL_DISTRIBUTION_POINTS_OID,
-    DerError, DerTlv, EKU_OID, KEY_USAGE_OID, Oid, SAN_OID, SKI_OID, has_tag, validate_der,
-    write_bit_string_with_unused, write_constructed, write_integer_unsigned, write_octet_string,
-    write_octet_string_with, write_oid, write_sequence, write_tlv, write_utf8_string,
+    AIA_OID, AKI_OID, BASIC_CONSTRAINTS_OID, CRL_DISTRIBUTION_POINTS_OID, DerError, DerTlv,
+    EKU_OID, KEY_USAGE_OID, SAN_OID, SKI_OID, has_tag, validate_der,
+};
+#[cfg(feature = "pki")]
+use crate::der::{
+    CERTIFICATE_POLICIES_OID, Oid, write_bit_string_with_unused, write_constructed,
+    write_integer_unsigned, write_octet_string, write_octet_string_with, write_oid, write_sequence,
+    write_tlv, write_utf8_string,
 };
 use crate::oids;
+#[cfg(feature = "pki")]
+use std::collections::BTreeMap;
 
+#[cfg(feature = "pki")]
 pub(super) const OCSP: &str = "1.3.6.1.5.5.7.48.1";
+#[cfg(feature = "pki")]
 pub(super) const CA_ISSUERS: &str = "1.3.6.1.5.5.7.48.2";
 const UPN: &[u8] = b"\x2b\x06\x01\x04\x01\x82\x37\x14\x02\x03";
 
@@ -70,6 +80,7 @@ impl KeyUsage {
         (self.0 & other.0) == other.0
     }
 
+    #[cfg(feature = "pki")]
     pub(super) fn validate_for(self, algorithm: KeyAlgorithm) -> Result<(), BuilderError> {
         let encipher_decipher = Self::ENCIPHER_ONLY | Self::DECIPHER_ONLY;
         let key_agreement_only = encipher_decipher | Self::KEY_AGREEMENT;
@@ -124,6 +135,7 @@ pub enum ExtendedKeyUsage {
 }
 
 impl ExtendedKeyUsage {
+    #[cfg(feature = "pki")]
     fn as_oid(&self) -> &str {
         match self {
             Self::ServerAuth => oids::SERVER_AUTHENTICATION,
@@ -183,6 +195,7 @@ pub struct ParsedExtension {
     pub value_der: Vec<u8>,
 }
 
+#[cfg(feature = "pki")]
 #[derive(Debug, Default)]
 pub(super) struct RequestedExtensions {
     pub(super) san: Vec<SubjectAltName>,
@@ -191,6 +204,7 @@ pub(super) struct RequestedExtensions {
     extra: BTreeMap<Oid, (bool, Vec<u8>)>,
 }
 
+#[cfg(feature = "pki")]
 impl RequestedExtensions {
     pub(super) fn insert(
         &mut self,
@@ -202,7 +216,7 @@ impl RequestedExtensions {
         if reserved(oid.as_bytes()) {
             return Err(BuilderError::ReservedExtensionOid);
         }
-        if value.len() > crate::pem::MAXIMUM_DECODED_LENGTH || validate_der(&value).is_err() {
+        if value.len() > wire::MAX_DOCUMENT_BYTES || validate_der(&value).is_err() {
             return Err(BuilderError::InvalidExtension);
         }
         self.extra.insert(oid, (critical, value));
@@ -255,6 +269,7 @@ impl RequestedExtensions {
     }
 }
 
+#[cfg(feature = "pki")]
 fn reserved(oid: &[u8]) -> bool {
     matches!(
         oid,
@@ -270,14 +285,17 @@ fn reserved(oid: &[u8]) -> bool {
     )
 }
 
+#[cfg(feature = "pki")]
 fn issuer_supported_critical(oid: &[u8]) -> bool {
     matches!(oid, BASIC_CONSTRAINTS_OID | KEY_USAGE_OID)
 }
 
+#[cfg(feature = "pki")]
 fn write_extension(out: &mut Vec<u8>, oid: &[u8], critical: bool, value: &[u8]) {
     write_extension_with(out, oid, critical, |out| out.extend_from_slice(value));
 }
 
+#[cfg(feature = "pki")]
 fn write_extension_with(
     out: &mut Vec<u8>,
     oid: &[u8],
@@ -293,6 +311,7 @@ fn write_extension_with(
     });
 }
 
+#[cfg(feature = "pki")]
 fn write_sequence_extension(
     out: &mut Vec<u8>,
     oid: &[u8],
@@ -302,6 +321,7 @@ fn write_sequence_extension(
     write_extension_with(out, oid, critical, |out| write_sequence(out, f));
 }
 
+#[cfg(feature = "pki")]
 pub(super) fn write_basic_constraints(out: &mut Vec<u8>, bc: BasicConstraints) {
     write_sequence_extension(out, BASIC_CONSTRAINTS_OID, bc.critical, |out| {
         if bc.is_ca {
@@ -313,6 +333,7 @@ pub(super) fn write_basic_constraints(out: &mut Vec<u8>, bc: BasicConstraints) {
     });
 }
 
+#[cfg(feature = "pki")]
 pub(super) fn write_key_identifiers(out: &mut Vec<u8>, ski: &[u8], aki: Option<&[u8]>) {
     write_extension_with(out, SKI_OID, false, |out| write_octet_string(out, ski));
     if let Some(aki) = aki {
@@ -320,6 +341,7 @@ pub(super) fn write_key_identifiers(out: &mut Vec<u8>, ski: &[u8], aki: Option<&
     }
 }
 
+#[cfg(feature = "pki")]
 pub(super) fn write_aia(
     out: &mut Vec<u8>,
     entries: &[AccessDescription],
@@ -341,6 +363,7 @@ pub(super) fn write_aia(
     Ok(())
 }
 
+#[cfg(feature = "pki")]
 pub(super) fn write_policies(out: &mut Vec<u8>, policies: &[String]) -> Result<(), BuilderError> {
     if !policies.is_empty() {
         let policies = distinct_oids(policies.iter().map(String::as_str))?;
@@ -353,6 +376,7 @@ pub(super) fn write_policies(out: &mut Vec<u8>, policies: &[String]) -> Result<(
     Ok(())
 }
 
+#[cfg(feature = "pki")]
 pub(super) fn write_crl_points(out: &mut Vec<u8>, uris: &[String]) -> Result<(), BuilderError> {
     if !uris.is_empty() {
         if uris.iter().any(|uri| !valid_uri(uri)) {
@@ -371,6 +395,7 @@ pub(super) fn write_crl_points(out: &mut Vec<u8>, uris: &[String]) -> Result<(),
     Ok(())
 }
 
+#[cfg(feature = "pki")]
 fn distinct_oids<'a>(texts: impl Iterator<Item = &'a str>) -> Result<Vec<Oid>, BuilderError> {
     let mut seen = BTreeSet::new();
     let mut oids = Vec::new();
@@ -384,6 +409,7 @@ fn distinct_oids<'a>(texts: impl Iterator<Item = &'a str>) -> Result<Vec<Oid>, B
     Ok(oids)
 }
 
+#[cfg(feature = "pki")]
 fn write_san(out: &mut Vec<u8>, san: &SubjectAltName) -> Result<(), BuilderError> {
     match san {
         SubjectAltName::Dns(name) if valid_dns(name, true) => write_tlv(out, 0x82, name.as_bytes()),
@@ -404,6 +430,7 @@ fn write_san(out: &mut Vec<u8>, san: &SubjectAltName) -> Result<(), BuilderError
     Ok(())
 }
 
+#[cfg(feature = "pki")]
 fn valid_dns(name: &str, wildcards: bool) -> bool {
     if name.len() > 253 {
         return false;
@@ -426,6 +453,7 @@ fn valid_dns(name: &str, wildcards: bool) -> bool {
     })
 }
 
+#[cfg(feature = "pki")]
 fn valid_email(mail: &str) -> bool {
     mail.split_once('@').is_some_and(|(local, domain)| {
         !local.is_empty()
@@ -436,6 +464,7 @@ fn valid_email(mail: &str) -> bool {
     })
 }
 
+#[cfg(feature = "pki")]
 fn valid_uri(uri: &str) -> bool {
     let Some((scheme, hier_part)) = uri.split_once("://") else {
         return false;
@@ -456,6 +485,7 @@ fn valid_uri(uri: &str) -> bool {
         && valid_uri_chars(fragment, b":@/?")
 }
 
+#[cfg(feature = "pki")]
 fn valid_authority(authority: &str) -> bool {
     let host_port = if let Some((user_info, host_port)) = authority.split_once('@') {
         if !valid_uri_chars(user_info, b":") {
@@ -477,10 +507,12 @@ fn valid_authority(authority: &str) -> bool {
     }
 }
 
+#[cfg(feature = "pki")]
 fn valid_port(port: &str) -> bool {
     port.bytes().all(|b| b.is_ascii_digit())
 }
 
+#[cfg(feature = "pki")]
 fn valid_ipv_future(host: &str) -> bool {
     host.strip_prefix(['v', 'V'])
         .and_then(|s| s.split_once('.'))
@@ -492,10 +524,12 @@ fn valid_ipv_future(host: &str) -> bool {
         })
 }
 
+#[cfg(feature = "pki")]
 fn uri_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=".contains(&b)
 }
 
+#[cfg(feature = "pki")]
 fn valid_uri_chars(text: &str, additional: &[u8]) -> bool {
     let mut bytes = text.as_bytes();
     while let Some((&byte, rest)) = bytes.split_first() {
@@ -578,6 +612,7 @@ impl ExtensionIndex {
             .collect()
     }
 
+    #[cfg(feature = "pki")]
     pub(super) fn has_unsupported_issuer_critical(&self, der: &[u8]) -> bool {
         self.0
             .iter()

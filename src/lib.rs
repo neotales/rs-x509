@@ -6,21 +6,22 @@
 
 //! X.509 certificate issuance and inspection, PKCS#10 requests, and SSH codecs.
 //!
-//! Keep the [`PrivateKey`] when creating a request with [`RequestBuilder`].
+//! Keep the `PrivateKey` when creating a request with `RequestBuilder`.
 //! Certificate authorities verify proof of possession, then supply an approved
-//! [`CertificateBuilder`] profile to [`Issuer::issue_request`]. Neither proof
+//! `CertificateBuilder` profile to `Issuer::issue_request`. Neither proof
 //! of possession nor a certificate signature check establishes trust.
 //! SSH conversion is available separately in the SSH modules.
 //!
 //! ## Issue a leaf under a private CA
 //!
 //! ```
+//! # #[cfg(feature = "pki")]
+//! # fn main() -> Result<(), neotales_x509::BuilderError> {
 //! use neotales_x509::{
 //!     CertificateBuilder, DistinguishedName, Issuer, PrivateKey, SubjectAltName, Validity,
 //! };
 //! use time::Duration;
 //!
-//! # fn main() -> Result<(), neotales_x509::BuilderError> {
 //! let validity = Validity::from_now(Duration::days(30))?;
 //! let root_key = PrivateKey::generate_ed25519()?;
 //! let root = CertificateBuilder::root_ca(
@@ -38,14 +39,17 @@
 //! leaf.verify_signature_with(&issuer.public_key())?; // Signature only, not trust.
 //! # Ok(())
 //! # }
+//! # #[cfg(not(feature = "pki"))]
+//! # fn main() {}
 //! ```
 //!
 //! ## Create and verify a PKCS#10 request
 //!
 //! ```
+//! # #[cfg(all(feature = "pki", feature = "pem"))]
+//! # fn main() -> Result<(), neotales_x509::BuilderError> {
 //! use neotales_x509::{CertificateRequest, DistinguishedName, PrivateKey, RequestBuilder};
 //!
-//! # fn main() -> Result<(), neotales_x509::BuilderError> {
 //! let key = PrivateKey::generate_p384()?;
 //! let request = RequestBuilder::new(DistinguishedName::new().common_name("Example"))
 //!     .sign(&key)?;
@@ -56,27 +60,50 @@
 //! // A CA still decides which name, usages, and extensions to approve.
 //! # Ok(())
 //! # }
+//! # #[cfg(not(all(feature = "pki", feature = "pem")))]
+//! # fn main() {}
 //! ```
 
+#[cfg(feature = "inspect")]
 pub mod builder;
+#[cfg(any(feature = "inspect", feature = "pem", feature = "ssh-x509"))]
 pub(crate) mod der;
+#[cfg(all(feature = "openssh-cert", feature = "inspect"))]
 pub mod openssh_cert;
+#[cfg(feature = "pem")]
 pub mod pem;
+#[cfg(feature = "ssh-x509")]
 pub mod ssh;
+#[cfg(feature = "openssh-cert")]
 pub mod ssh_cert;
+#[cfg(feature = "ssh-keypair")]
 pub mod ssh_keypair;
 
+#[cfg(feature = "openssh-bcrypt")]
 pub mod openssh_bcrypt;
+#[cfg(any(feature = "openssh-cert", feature = "pki"))]
+mod rsa_components;
+#[cfg(any(
+    feature = "openssh-cert",
+    feature = "ssh-x509",
+    feature = "ssh-keypair"
+))]
 mod ssh_wire;
 
+#[cfg(feature = "inspect")]
 pub use builder::{
-    AccessDescription, BasicConstraints, BuilderError, Certificate, CertificateBuilder,
-    CertificateChain, CertificateRequest, DistinguishedName, ExtendedKeyUsage, Issuer,
-    KeyAlgorithm, KeyUsage, ParsedExtension, PrivateKey, PublicKey, RequestBuilder, SerialNumber,
-    SignatureScheme, SubjectAltName, Validity, VerifiedCertificateRequest,
+    AccessDescription, BasicConstraints, BuilderError, Certificate, CertificateChain,
+    CertificateRequest, DistinguishedName, ExtendedKeyUsage, KeyAlgorithm, KeyUsage,
+    ParsedExtension, PublicKey, SerialNumber, SignatureScheme, SubjectAltName, Validity,
+    VerifiedCertificateRequest,
 };
+#[cfg(feature = "pki")]
+pub use builder::{CertificateBuilder, Issuer, PrivateKey, RequestBuilder};
+#[cfg(all(feature = "openssh-cert", feature = "inspect"))]
 pub use openssh_cert::OpenSshCertError;
+#[cfg(feature = "ssh-x509")]
 pub use ssh::SshX509Error;
+#[cfg(feature = "ssh-keypair")]
 pub use ssh_keypair::{SshKeyError, SshKeyToX509, X509KeyPair, ssh_keypair_to_x509};
 
 /// RFC 8410 Ed25519 object identifier.

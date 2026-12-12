@@ -4,11 +4,11 @@
 //! trusts one without checking walks off the end of a buffer at a length nobody
 //! picked in advance. Every parser in this crate is a worse case than that,
 //! because the length is not merely in the bytes, it is *read out of the bytes*
-//! and used to slice. [`ssh::from_ssh_wire`] takes a four-byte big-endian length
-//! and returns the next `length` bytes; [`openssh_cert::parse`] and
+//! and used to slice. [`ssh::from_legacy_ssh_wire`] takes a four-byte big-endian length
+//! and returns the next `length` bytes; [`openssh_cert::parse_untrusted_embedded_key`] and
 //! [`ssh_cert::parse_certificate`] do the same a dozen times over, for the nonce,
 //! the certified key, each principal, each option, and the signature. The DER
-//! walkers behind [`ssh::to_ssh_wire`] and
+//! walkers behind [`ssh::to_legacy_ssh_wire`] and
 //! [`openssh_cert::x509_to_openssh_certificate`] do the same recursively.
 //!
 //! So this file enumerates, for every parser in `neotales-x509` a caller can
@@ -16,12 +16,12 @@
 //!
 //! | entry point | input | what a cut can break |
 //! |---|---|---|
-//! | [`ssh::to_ssh_wire`] | certificate DER | the recursive DER length walk |
+//! | [`ssh::to_legacy_ssh_wire`] | certificate DER | the recursive DER length walk |
 //! | [`openssh_cert::x509_to_openssh_certificate`] | certificate DER | the same walk, plus the ASN.1 times |
-//! | [`ssh::from_ssh_wire`] | RFC 6187 blob | two SSH string lengths |
-//! | [`ssh::from_authorized_key`] | authorized-key line | base-64, then the blob |
-//! | [`openssh_cert::parse`] | OpenSSH v01 certificate | a dozen SSH string lengths |
-//! | [`ssh_cert::parse_certificate`] | OpenSSH certificate | the same, in a second implementation |
+//! | [`ssh::from_legacy_ssh_wire`] | legacy two-string blob | two SSH string lengths |
+//! | [`ssh::from_legacy_authorized_key`] | authorized-key line | base64, then the blob |
+//! | [`openssh_cert::parse_untrusted_embedded_key`] | OpenSSH v01 certificate | a dozen SSH string lengths |
+//! | [`ssh_cert::parse_certificate`] | OpenSSH certificate | the shared parser |
 //!
 //! Every one of them asserts a typed error whose classification matches the
 //! offset the cut landed at, never a panic, and never a hang.
@@ -48,9 +48,7 @@
 //! thousand parses of inputs a few hundred bytes long. The OpenSSH certificate
 //! is built from fixed 32-byte seeds and signed with deterministic Ed25519, so
 //! every run sweeps exactly the same bytes; the sizes are asserted rather than
-//! assumed. `verify_certificate` and `openssh_cert::parse` each do one
-//! signature verification per cut, which is the expensive part and still lands
-//! the file in the default suite at a tenth of a second.
+//! assumed. A cut never reaches signature verification.
 //!
 //! # The DER fixture's validity window
 //!
@@ -69,11 +67,12 @@
 // finding. Scoped to this file, so an undocumented public item in the crate is
 //! still reported.
 #![allow(missing_docs)]
+#![cfg(feature = "ssh-compat")]
 
 use ed25519_dalek::{Signer, SigningKey};
 use neotales_x509::{
     OpenSshCertError, SshX509Error,
-    openssh_cert::{self, OpenSshCertKind, OpenSshCertRequest},
+    openssh_cert::{self, OpenSshCertRequest, OpenSshCertificateKind},
     ssh,
     ssh_cert::{self, CertificateError, CertificateType, WireError},
 };
@@ -182,6 +181,10 @@ fn signing_key(start: u8) -> SigningKey {
 /// worth sweeping: a fix to one parser's reader would not be a fix to the
 /// other's.
 fn signed_certificate() -> (Vec<u8>, [u8; 32]) {
+    signed_certificate_with_nonce(&[1, 2, 3])
+}
+
+fn signed_certificate_with_nonce(nonce: &[u8]) -> (Vec<u8>, [u8; 32]) {
     let authority = signing_key(0);
     let subject = signing_key(32).verifying_key().to_bytes();
     let authority_point = authority.verifying_key().to_bytes();
@@ -203,7 +206,7 @@ fn signed_certificate() -> (Vec<u8>, [u8; 32]) {
 
     let mut signed = Vec::new();
     signed.extend_from_slice(&ssh_string(b"ssh-ed25519-cert-v01@openssh.com"));
-    signed.extend_from_slice(&ssh_string(&[1, 2, 3]));
+    signed.extend_from_slice(&ssh_string(nonce));
     signed.extend_from_slice(&ssh_string(&subject));
     signed.extend_from_slice(&1_u64.to_be_bytes());
     signed.extend_from_slice(&1_u32.to_be_bytes());
@@ -227,9 +230,9 @@ fn signed_certificate() -> (Vec<u8>, [u8; 32]) {
 }
 
 /// Every length of a real certificate, through the DER walker in
-/// [`ssh::to_ssh_wire`].
+/// [`ssh::to_legacy_ssh_wire`].
 ///
-/// `to_ssh_wire` is the only entry point in the crate whose whole job is
+/// `to_legacy_ssh_wire` is the entry point whose whole job is
 /// "parse this DER and tell me the SSH key type", so it is the direct way to
 /// reach the recursive length walk. The certificate has a three-byte outer
 /// length, so the very first cut already points the walk past the end of the
@@ -242,15 +245,15 @@ fn every_truncation_of_a_certificate_is_a_typed_error() {
 
     // The full certificate converts, and the key type it reports is the one a
     // truncation must never be able to report.
-    let wire = ssh::to_ssh_wire(&der).expect("fixture conversion");
+    let wire = ssh::to_legacy_ssh_wire(&der).expect("fixture conversion");
     assert_eq!(wire.len(), 4 + KEY_TYPE + 4 + der.len());
     assert_eq!(&wire[..4], &[0, 0, 0, 18]);
     assert_eq!(&wire[4..4 + KEY_TYPE], b"x509v3-ssh-ed25519");
-    assert_eq!(ssh::from_ssh_wire(&wire).expect("round trip"), der);
+    assert_eq!(ssh::from_legacy_ssh_wire(&wire).expect("round trip"), der);
 
     for length in 0..der.len() {
         assert_eq!(
-            ssh::to_ssh_wire(&der[..length]),
+            ssh::to_legacy_ssh_wire(&der[..length]),
             Err(SshX509Error::InvalidCertificate),
             "DER length {length} should be rejected as an invalid certificate"
         );
@@ -263,7 +266,7 @@ fn every_truncation_of_a_certificate_is_a_typed_error() {
         1usize, 2, 3, 4, 5, 7, 12, 15, 17, 22, 51, 68, 83, 114, 158, 193, 264,
     ] {
         assert_eq!(
-            ssh::to_ssh_wire(&der[..length]),
+            ssh::to_legacy_ssh_wire(&der[..length]),
             Err(SshX509Error::InvalidCertificate),
             "DER length {length} should be rejected as an invalid certificate"
         );
@@ -290,11 +293,11 @@ fn every_truncation_of_a_certificate_is_a_typed_error() {
 fn every_truncation_of_a_certificate_for_openssh_is_a_typed_error() {
     let der = certificate_der();
     let request = OpenSshCertRequest {
-        kind: OpenSshCertKind::Host,
+        kind: OpenSshCertificateKind::Host,
         serial: 7,
         key_id: KEY_ID.to_owned(),
         principals: vec![PRINCIPAL.to_owned()],
-        nonce: vec![9, 9],
+        nonce: Some(vec![9; 16]),
         critical_options: Vec::new(),
         extensions: Vec::new(),
     };
@@ -302,7 +305,10 @@ fn every_truncation_of_a_certificate_for_openssh_is_a_typed_error() {
     let blob = openssh_cert::x509_to_openssh_certificate(&der, &request, &seed_range(0))
         .expect("fixture conversion");
     assert_eq!(
-        openssh_cert::parse(&blob).expect("fixture parses").key_id,
+        openssh_cert::parse_untrusted_embedded_key(&blob)
+            .expect("fixture parses")
+            .certificate()
+            .key_id(),
         KEY_ID
     );
 
@@ -316,10 +322,10 @@ fn every_truncation_of_a_certificate_for_openssh_is_a_typed_error() {
     }
 }
 
-/// Every length of a real RFC 6187 SSH public-key blob.
+/// Every length of a legacy two-string SSH public-key blob.
 ///
 /// The blob is two SSH strings, so a cut has to be classified by which of the
-/// two it lands in. Both are `InvalidSsh`, which is correct, but the assertion
+/// two it lands in. Both are `InvalidWire`, which is correct, but the assertion
 /// is that the *content* errors — `InvalidCertificate` and
 /// `UnsupportedAlgorithm`, both of which are reachable from a complete blob with
 /// the wrong bytes — never appear, because a cut cannot have produced a
@@ -327,7 +333,7 @@ fn every_truncation_of_a_certificate_for_openssh_is_a_typed_error() {
 #[test]
 fn every_truncation_of_an_ssh_wire_blob_is_a_typed_error() {
     let der = certificate_der();
-    let wire = ssh::to_ssh_wire(&der).expect("fixture conversion");
+    let wire = ssh::to_legacy_ssh_wire(&der).expect("fixture conversion");
     assert_eq!(wire.len(), 4 + KEY_TYPE + 4 + der.len());
 
     // The two offsets worth naming: the end of the first string, which is where
@@ -338,8 +344,8 @@ fn every_truncation_of_an_ssh_wire_blob_is_a_typed_error() {
 
     for length in 0..wire.len() {
         assert_eq!(
-            ssh::from_ssh_wire(&wire[..length]).map(|_| ()),
-            Err(SshX509Error::InvalidSsh),
+            ssh::from_legacy_ssh_wire(&wire[..length]).map(|_| ()),
+            Err(SshX509Error::InvalidWire),
             "wire length {length} should be rejected as invalid SSH framing"
         );
     }
@@ -356,8 +362,8 @@ fn every_truncation_of_an_ssh_wire_blob_is_a_typed_error() {
         wire.len() - 1,
     ] {
         assert_eq!(
-            ssh::from_ssh_wire(&wire[..length]).map(|_| ()),
-            Err(SshX509Error::InvalidSsh),
+            ssh::from_legacy_ssh_wire(&wire[..length]).map(|_| ()),
+            Err(SshX509Error::InvalidWire),
             "wire length {length} should be rejected as invalid SSH framing"
         );
     }
@@ -368,22 +374,21 @@ fn every_truncation_of_an_ssh_wire_blob_is_a_typed_error() {
     let mut wrong_type = wire.clone();
     wrong_type[4] = b'X';
     assert_eq!(
-        ssh::from_ssh_wire(&wrong_type).map(|_| ()),
-        Err(SshX509Error::InvalidSsh),
-        "a mismatched key type is a framing failure here"
+        ssh::from_legacy_ssh_wire(&wrong_type).map(|_| ()),
+        Err(SshX509Error::AlgorithmMismatch),
     );
     let mut zero_length = wire.clone();
     zero_length[..4].copy_from_slice(&0_u32.to_be_bytes());
     assert_eq!(
-        ssh::from_ssh_wire(&zero_length).map(|_| ()),
-        Err(SshX509Error::InvalidSsh)
+        ssh::from_legacy_ssh_wire(&zero_length).map(|_| ()),
+        Err(SshX509Error::InvalidWire)
     );
     // Trailing data after the second string is rejected rather than ignored.
     let mut trailing = wire.clone();
     trailing.push(0);
     assert_eq!(
-        ssh::from_ssh_wire(&trailing).map(|_| ()),
-        Err(SshX509Error::InvalidSsh)
+        ssh::from_legacy_ssh_wire(&trailing).map(|_| ()),
+        Err(SshX509Error::InvalidWire)
     );
 }
 
@@ -402,7 +407,7 @@ fn every_truncation_of_an_ssh_wire_blob_is_a_typed_error() {
 #[test]
 fn every_truncation_of_an_authorized_key_line_is_a_typed_error() {
     let der = certificate_der();
-    let line = ssh::to_authorized_key(&der).expect("fixture conversion");
+    let line = ssh::to_legacy_authorized_key(&der).expect("fixture conversion");
     let alphabet_at = KEY_TYPE + 1;
     assert_eq!(&line[..KEY_TYPE], "x509v3-ssh-ed25519");
     assert_eq!(
@@ -412,43 +417,51 @@ fn every_truncation_of_an_authorized_key_line_is_a_typed_error() {
     );
     assert_eq!(
         line.len(),
-        alphabet_at + 4 * ssh::to_ssh_wire(&der).expect("fixture").len().div_ceil(3),
+        alphabet_at
+            + 4 * ssh::to_legacy_ssh_wire(&der)
+                .expect("fixture")
+                .len()
+                .div_ceil(3),
         "the line is the key type, a space, and the padded blob"
     );
 
-    assert_eq!(ssh::from_authorized_key(&line).expect("full"), der);
+    assert_eq!(ssh::from_legacy_authorized_key(&line).expect("full"), der);
 
     for length in 0..line.len() {
         let cut = &line[..length];
-        let error = ssh::from_authorized_key(cut)
+        let error = ssh::from_legacy_authorized_key(cut)
             .err()
             .unwrap_or_else(|| panic!("authorized-key length {length} was accepted"));
         assert_eq!(
             error,
-            SshX509Error::InvalidSsh,
-            "authorized-key length {length} should be rejected as invalid SSH"
+            if length > alphabet_at && !(length - alphabet_at).is_multiple_of(4) {
+                SshX509Error::InvalidBase64
+            } else {
+                SshX509Error::InvalidWire
+            },
+            "authorized-key length {length} should be rejected at the correct stage"
         );
     }
 
     // The space between the key type and the alphabet, both ways round.
     for length in [alphabet_at - 1, alphabet_at] {
         assert_eq!(
-            ssh::from_authorized_key(&line[..length]),
-            Err(SshX509Error::InvalidSsh),
+            ssh::from_legacy_authorized_key(&line[..length]),
+            Err(SshX509Error::InvalidWire),
             "a line with no alphabet at all must be rejected"
         );
     }
     // The three canonical final-group lengths.
     for length in [line.len() - 3, line.len() - 2, line.len() - 1] {
         assert_eq!(
-            ssh::from_authorized_key(&line[..length]),
-            Err(SshX509Error::InvalidSsh),
+            ssh::from_legacy_authorized_key(&line[..length]),
+            Err(SshX509Error::InvalidBase64),
             "a partial final base-64 group must be rejected"
         );
     }
     // Trailing text is a comment and is allowed; trailing *whitespace* is too.
     assert_eq!(
-        ssh::from_authorized_key(&format!("  {line} a comment  ")).expect("comment"),
+        ssh::from_legacy_authorized_key(&format!("  {line} a comment  ")).expect("comment"),
         der
     );
 }
@@ -461,8 +474,8 @@ fn every_truncation_of_an_authorized_key_line_is_a_typed_error() {
 /// inside the nested option value has to be caught by the inner reader rather
 /// than being handed to the outer one as a short option.
 ///
-/// [`openssh_cert::openssh_certificate_to_x509_identity`] takes the same bytes
-/// and delegates the entire wire format to [`openssh_cert::parse`], so it is
+/// [`openssh_cert::untrusted_openssh_certificate_to_x509_identity`] takes the same bytes
+/// and delegates to [`openssh_cert::parse_untrusted_embedded_key`], so it is
 /// swept here alongside its caller and asserted to agree at every offset. A
 /// divergence between the two is itself a finding.
 #[test]
@@ -470,27 +483,26 @@ fn every_truncation_of_an_openssh_v01_certificate_is_a_typed_error() {
     let (blob, _) = signed_certificate();
     assert_eq!(blob.len(), 348, "the OpenSSH certificate fixture is pinned");
 
-    let certificate = openssh_cert::parse(&blob).expect("fixture parses");
-    assert_eq!(certificate.key_id, KEY_ID);
-    assert_eq!(certificate.principals, [PRINCIPAL.to_owned()]);
-    assert_eq!(certificate.critical_options.len(), 1);
-    assert_eq!(certificate.extensions.len(), 1);
-    assert_eq!(
-        openssh_cert::to_wire(&certificate).expect("wire round trip"),
-        blob
-    );
+    let certificate = openssh_cert::parse_untrusted_embedded_key(&blob).expect("fixture parses");
+    let fields = certificate.certificate();
+    assert_eq!(fields.key_id(), KEY_ID);
+    assert_eq!(fields.principals(), [PRINCIPAL.to_owned()]);
+    assert_eq!(fields.critical_options().len(), 1);
+    assert_eq!(fields.extensions().len(), 1);
+    assert_eq!(openssh_cert::to_wire(&certificate), blob);
 
     // Every offset below the full length is a framing failure. Content errors
     // are not reachable from a prefix, and asserting the exact variant is what
     // says so.
     for length in 0..blob.len() {
         assert_eq!(
-            openssh_cert::parse(&blob[..length]).map(|_| ()),
+            openssh_cert::parse_untrusted_embedded_key(&blob[..length]).map(|_| ()),
             Err(OpenSshCertError::InvalidSsh),
             "v01 length {length} should be rejected as invalid SSH framing"
         );
         assert_eq!(
-            openssh_cert::openssh_certificate_to_x509_identity(&blob[..length]).map(|_| ()),
+            openssh_cert::untrusted_openssh_certificate_to_x509_identity(&blob[..length])
+                .map(|_| ()),
             Err(OpenSshCertError::InvalidSsh),
             "identity length {length} should agree with the parser it delegates to"
         );
@@ -500,7 +512,7 @@ fn every_truncation_of_an_openssh_v01_certificate_is_a_typed_error() {
     // parser's sweep.
     for length in named_offsets(blob.len()) {
         assert_eq!(
-            openssh_cert::parse(&blob[..length]).map(|_| ()),
+            openssh_cert::parse_untrusted_embedded_key(&blob[..length]).map(|_| ()),
             Err(OpenSshCertError::InvalidSsh),
             "v01 length {length} should be rejected as invalid SSH framing"
         );
@@ -515,13 +527,13 @@ fn every_truncation_of_an_openssh_v01_certificate_is_a_typed_error() {
         .last_mut()
         .expect("the fixture has a signature byte") ^= 1;
     assert_eq!(
-        openssh_cert::parse(&bad_signature).map(|_| ()),
+        openssh_cert::parse_untrusted_embedded_key(&bad_signature).map(|_| ()),
         Err(OpenSshCertError::BadSignature)
     );
     let mut bad_algorithm = blob.clone();
     bad_algorithm[4] = b'X';
     assert_eq!(
-        openssh_cert::parse(&bad_algorithm).map(|_| ()),
+        openssh_cert::parse_untrusted_embedded_key(&bad_algorithm).map(|_| ()),
         Err(OpenSshCertError::UnsupportedAlgorithm)
     );
     // And an empty nonce at full length, which is a content failure the cut
@@ -531,10 +543,9 @@ fn every_truncation_of_an_openssh_v01_certificate_is_a_typed_error() {
         &blob[4..4 + ALGORITHM_LENGTH],
         b"ssh-ed25519-cert-v01@openssh.com"
     );
-    let mut empty_nonce = blob.clone();
-    empty_nonce[4 + ALGORITHM_LENGTH..8 + ALGORITHM_LENGTH].copy_from_slice(&0_u32.to_be_bytes());
+    let (empty_nonce, _) = signed_certificate_with_nonce(&[]);
     assert_eq!(
-        openssh_cert::parse(&empty_nonce).map(|_| ()),
+        openssh_cert::parse_untrusted_embedded_key(&empty_nonce).map(|_| ()),
         Err(OpenSshCertError::InvalidCertificate)
     );
 }

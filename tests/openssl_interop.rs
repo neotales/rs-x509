@@ -1,5 +1,5 @@
 //! Independent OpenSSL checks for RFC 5280 chains and PKCS#10 exchange.
-#![cfg(unix)]
+#![cfg(all(unix, feature = "pki", feature = "pem"))]
 
 use std::{
     fs,
@@ -92,6 +92,22 @@ fn name(cn: &str) -> DistinguishedName {
 fn window() -> Validity {
     let now = OffsetDateTime::now_utc();
     Validity::new(now - Duration::days(1), now + Duration::days(1)).unwrap()
+}
+
+#[test]
+fn openssl_reads_rsa_pkcs8_and_agrees_on_spki_der() {
+    if !available() {
+        return;
+    }
+    let scratch = Scratch::new();
+    let key = PrivateKey::generate_rsa(2048).unwrap();
+    let der = key.to_pkcs8_der().unwrap();
+    let public = openssl(
+        &scratch.0,
+        &["pkey", "-inform", "DER", "-pubout", "-outform", "DER"],
+        &der,
+    );
+    assert_eq!(public, key.public_key().as_spki_der());
 }
 
 #[test]

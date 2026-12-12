@@ -1,14 +1,16 @@
 //! Public-parser coverage for canonical OpenSSH RSA certificates and size limits.
+#![cfg(feature = "openssh-cert")]
 
 use neotales_x509::ssh_cert::{CertificateError, SSH_RSA, SSH_RSA_CERT_V01, parse_certificate};
+#[cfg(feature = "pki")]
 use neotales_x509::{
     CertificateBuilder, DistinguishedName, PrivateKey, Validity,
     openssh_cert::{
-        CertifiedPublicKey, OpenSshCertKind, OpenSshCertRequest,
-        openssh_certificate_to_x509_identity, parse, to_wire, x509_to_openssh_certificate,
+        CertifiedPublicKey, OpenSshCertRequest, OpenSshCertificateKind,
+        parse_untrusted_embedded_key, to_wire, untrusted_openssh_certificate_to_x509_identity,
+        x509_to_openssh_certificate,
     },
 };
-use x509_parser::parse_x509_certificate;
 
 fn ssh_string(bytes: &[u8]) -> Vec<u8> {
     let mut output = u32::try_from(bytes.len())
@@ -132,6 +134,7 @@ fn public_certificate_parser_rejects_noncanonical_and_negative_rsa_mpints() {
 }
 
 #[test]
+#[cfg(feature = "pki")]
 fn legacy_conversion_round_trips_a_high_bit_rsa_modulus() {
     let key = PrivateKey::generate_rsa(2048).unwrap();
     let profile = CertificateBuilder::new(
@@ -141,23 +144,25 @@ fn legacy_conversion_round_trips_a_high_bit_rsa_modulus() {
     let x509 = profile.self_sign(&key).unwrap();
     let der = x509.as_der();
     let request = OpenSshCertRequest {
-        kind: OpenSshCertKind::Host,
+        kind: OpenSshCertificateKind::Host,
         serial: 1,
         key_id: "test".into(),
         principals: vec!["test.example".into()],
-        nonce: vec![0x7e; 32],
+        nonce: Some(vec![0x7e; 32]),
         critical_options: Vec::new(),
         extensions: Vec::new(),
     };
     let wire = x509_to_openssh_certificate(der, &request, &[0xa5; 32]).unwrap();
-    let certificate = parse(&wire).unwrap();
-    let CertifiedPublicKey::Rsa { modulus, .. } = &certificate.certified_key else {
+    let certificate = parse_untrusted_embedded_key(&wire).unwrap();
+    let CertifiedPublicKey::Rsa { modulus, .. } = certificate.certified_key() else {
         panic!("expected an RSA key");
     };
     assert_eq!(modulus.len(), 256);
     assert!(modulus[0] >= 0x80);
-    assert_eq!(to_wire(&certificate).unwrap(), wire);
-    let identity = openssh_certificate_to_x509_identity(&wire).unwrap();
-    let (_, x509) = parse_x509_certificate(der).unwrap();
-    assert_eq!(identity.subject_public_key_info, x509.public_key().raw);
+    assert_eq!(to_wire(&certificate), wire);
+    let identity = untrusted_openssh_certificate_to_x509_identity(&wire).unwrap();
+    assert_eq!(
+        identity.subject_public_key_info,
+        x509.subject_public_key_info_der()
+    );
 }

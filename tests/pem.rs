@@ -1,4 +1,5 @@
 //! Public PEM framing, size, and DER contracts.
+#![cfg(feature = "pem")]
 
 use neotales_x509::pem::{
     MAXIMUM_BUNDLE_BLOCKS, MAXIMUM_BUNDLE_DECODED_LENGTH, MAXIMUM_DECODED_LENGTH, PemError, decode,
