@@ -134,7 +134,7 @@ pub use builder::{CertificateBuilder, Issuer, PrivateKey, RequestBuilder};
 #[cfg(all(feature = "openssh-cert", feature = "inspect"))]
 pub use openssh_cert::OpenSshCertError;
 #[cfg(feature = "pkcs12")]
-pub use pkcs12::{Pkcs12, Pkcs12Builder, Pkcs12Error};
+pub use pkcs12::{Pkcs12, Pkcs12Builder, Pkcs12Error, Pkcs12ImportPolicy};
 #[cfg(feature = "ssh-x509")]
 pub use ssh::SshX509Error;
 #[cfg(feature = "ssh-keypair")]

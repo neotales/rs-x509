@@ -67,6 +67,15 @@ pub(super) fn mac(
     iterations: u32,
     authenticated_safe: &[u8],
 ) -> Zeroizing<Output<HmacSha256>> {
+    let key = mac_key(bmp_password, salt, iterations);
+    let mut mac = hmac(&key);
+    mac.update(authenticated_safe);
+    let mut tag = Zeroizing::new(Output::<HmacSha256>::default());
+    mac.finalize_into(&mut tag);
+    tag
+}
+
+fn mac_key(bmp_password: &[u8], salt: &[u8], iterations: u32) -> Zeroizing<Output<Sha256>> {
     // RFC 7292 Appendix B.2: v = 64, ID = 3. Repeat salt and password to a
     // multiple of v. We need only one u-byte block, so I is never adjusted.
     let mut hash = Sha256::new();
@@ -88,11 +97,7 @@ pub(super) fn mac(
         Digest::update(&mut hash, key.as_slice());
         Digest::finalize_into(hash, &mut key);
     }
-    let mut mac = hmac(&key);
-    mac.update(authenticated_safe);
-    let mut tag = Zeroizing::new(Output::<HmacSha256>::default());
-    mac.finalize_into(&mut tag);
-    tag
+    key
 }
 
 pub(super) fn padded_len(len: usize) -> usize {
@@ -173,6 +178,29 @@ fn xor(left: &mut [u8], right: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // RFC 6070-style inputs (its published vectors use SHA-1); expected
+    // SHA-256 output from OpenSSL PBKDF2 with password, salt and two rounds.
+    #[test]
+    fn pbkdf2_hmac_sha256_known_answer() {
+        assert_eq!(
+            pbkdf2("password", b"salt", 2).as_slice(),
+            b"\xae\x4d\x0c\x95\xaf\x6b\x46\xd3\x2d\x0a\xdf\xf9\x28\xf0\x6d\xd0\
+              \x2a\x30\x3f\x8e\xf3\xc2\x51\xdf\xd6\xe2\xd8\x5a\x95\x47\x4c\x43"
+        );
+    }
+
+    // Independent OpenSSL PKCS12KDF SHA-256 vector, ID 3, 2048 rounds,
+    // using the terminated BMP password and salt shown here.
+    #[test]
+    fn appendix_b_sha256_mac_key_known_answer() {
+        let password = bmp_password("smeg").unwrap();
+        assert_eq!(
+            mac_key(&password, b"\x0a\x58\xcf\x64\x53\x0d\x82\x3f", 2048).as_slice(),
+            b"\xe4\x38\x8c\xd8\x89\x83\x08\x3b\x1d\x15\x52\x86\x74\x06\xcb\x34\
+              \x26\xe1\x6c\xbc\xf4\x35\x8c\x7b\xf5\xa9\x7c\xdb\x2a\x11\xdb\x46"
+        );
+    }
 
     // Exercise every padding length and byte position in the CBC codec.
     #[test]

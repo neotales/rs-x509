@@ -10,7 +10,7 @@ use crate::{
     der::{
         DerCursor, DerTlv, SHA256_OID, has_tag, next_tlv, parse_algorithm_identifier, validated_tlv,
     },
-    pkcs12::{MAX_BAGS, MAX_NAME_BYTES, Pkcs12, Pkcs12Error, crypto},
+    pkcs12::{MAX_BAGS, MAX_NAME_BYTES, Pkcs12, Pkcs12Error, Pkcs12ImportPolicy, crypto},
 };
 
 const SEQUENCE: u8 = 0x30;
@@ -23,14 +23,14 @@ const SET: u8 = 0x31;
 pub(in crate::pkcs12) fn decode(
     der: &[u8],
     passphrase: &str,
-    max_iterations: u32,
+    policy: &Pkcs12ImportPolicy,
 ) -> Result<Pkcs12, Pkcs12Error> {
-    let auth_safe = authenticated_safe(der, passphrase, max_iterations)?;
+    let auth_safe = authenticated_safe(der, passphrase, policy)?;
     let mut infos = document(auth_safe)?;
     let mut bags = Bags::default();
     let mut budget = Budget {
-        max_iterations,
-        remaining_iterations: 2 * max_iterations,
+        policy,
+        remaining_iterations: 2 * policy.max_iterations,
     };
     for _ in 0..MAX_BAGS {
         if infos.is_empty() {
@@ -55,7 +55,7 @@ pub(in crate::pkcs12) fn decode(
 fn authenticated_safe<'a>(
     der: &'a [u8],
     password: &str,
-    max_iterations: u32,
+    policy: &Pkcs12ImportPolicy,
 ) -> Result<&'a [u8], Pkcs12Error> {
     let mut pfx = document(der)?;
     if take(&mut pfx, INTEGER)?.content != [3] {
@@ -74,13 +74,22 @@ fn authenticated_safe<'a>(
     null_or_absent(params)?;
     let tag = exact(digest_info, OCTETS)?.content;
     let salt = take(&mut mac_data, OCTETS)?.content;
-    if tag.len() != crypto::DIGEST_BYTES || salt.is_empty() {
+    if tag.len() != crypto::DIGEST_BYTES {
         return Err(Pkcs12Error::InvalidDer);
     }
+    check_salt(salt, policy)?;
     let rounds = if mac_data.is_empty() {
-        check_iterations(1, max_iterations)?
+        if !policy.allow_default_mac_iterations_one {
+            return Err(Pkcs12Error::IterationLimit);
+        }
+        check_iterations(1, policy)?
     } else {
-        iterations(exact(mac_data, INTEGER)?, max_iterations)?
+        let count = exact(mac_data, INTEGER)?;
+        // DER requires the DEFAULT value in MacData to be omitted.
+        if count.content == [1] {
+            return Err(Pkcs12Error::InvalidDer);
+        }
+        iterations(count, policy)?
     };
     let bmp = crypto::bmp_password(password)?;
     let actual = crypto::mac(&bmp, salt, rounds, auth_safe);
@@ -93,7 +102,7 @@ fn authenticated_safe<'a>(
 fn open_encrypted_safe(
     value: &[u8],
     passphrase: &str,
-    budget: &mut Budget,
+    budget: &mut Budget<'_>,
 ) -> Result<Zeroizing<Vec<u8>>, Pkcs12Error> {
     let mut fields = exact(value, SEQUENCE)?.content;
     if take(&mut fields, INTEGER)?.content != [0] {
@@ -117,7 +126,7 @@ impl Bags {
         &mut self,
         der: &[u8],
         passphrase: &str,
-        budget: &mut Budget,
+        budget: &mut Budget<'_>,
     ) -> Result<(), Pkcs12Error> {
         let mut bags = document(der)?;
         while !bags.is_empty() {
@@ -183,7 +192,7 @@ impl Bags {
         Ok(Pkcs12 {
             certificate,
             private_key,
-            ca_certificates: self
+            additional_certificates: self
                 .certificates
                 .into_iter()
                 .map(|(cert, _)| cert)
@@ -241,8 +250,8 @@ fn read_name(bytes: &[u8]) -> Result<String, Pkcs12Error> {
         .collect()
 }
 
-struct Budget {
-    max_iterations: u32,
+struct Budget<'a> {
+    policy: &'a Pkcs12ImportPolicy,
     remaining_iterations: u32,
 }
 
@@ -253,7 +262,7 @@ struct Pbes2<'a> {
 }
 
 impl<'a> Pbes2<'a> {
-    fn parse(fields: &mut &'a [u8], budget: &mut Budget) -> Result<Self, Pkcs12Error> {
+    fn parse(fields: &mut &'a [u8], budget: &mut Budget<'_>) -> Result<Self, Pkcs12Error> {
         let (oid, params) = algorithm(fields)?;
         require_oid(oid, PBES2)?;
         let mut fields = required_params(params, SEQUENCE)?.content;
@@ -261,10 +270,8 @@ impl<'a> Pbes2<'a> {
         require_oid(kdf, PBKDF2)?;
         let mut kdf_params = required_params(params, SEQUENCE)?.content;
         let salt = take(&mut kdf_params, OCTETS)?.content;
-        if salt.is_empty() {
-            return Err(Pkcs12Error::InvalidDer);
-        }
-        let rounds = iterations(take(&mut kdf_params, INTEGER)?, budget.max_iterations)?;
+        check_salt(salt, budget.policy)?;
+        let rounds = iterations(take(&mut kdf_params, INTEGER)?, budget.policy)?;
         if kdf_params.first() == Some(&INTEGER) && take(&mut kdf_params, INTEGER)?.content != [32] {
             return Err(Pkcs12Error::UnsupportedFormat);
         }
@@ -299,7 +306,17 @@ impl<'a> Pbes2<'a> {
     }
 }
 
-fn iterations(integer: DerTlv<'_>, max: u32) -> Result<u32, Pkcs12Error> {
+fn check_salt(salt: &[u8], policy: &Pkcs12ImportPolicy) -> Result<(), Pkcs12Error> {
+    if salt.is_empty() {
+        Err(Pkcs12Error::InvalidDer)
+    } else if salt.len() < policy.min_salt_len {
+        Err(Pkcs12Error::SaltTooShort)
+    } else {
+        Ok(())
+    }
+}
+
+fn iterations(integer: DerTlv<'_>, policy: &Pkcs12ImportPolicy) -> Result<u32, Pkcs12Error> {
     if integer.content[0] & 0x80 != 0 {
         return Err(Pkcs12Error::IterationLimit);
     }
@@ -311,11 +328,11 @@ fn iterations(integer: DerTlv<'_>, max: u32) -> Result<u32, Pkcs12Error> {
         return Err(Pkcs12Error::IterationLimit);
     }
     let rounds = bytes.iter().fold(0, |n, &byte| (n << 8) | u32::from(byte));
-    check_iterations(rounds, max)
+    check_iterations(rounds, policy)
 }
 
-fn check_iterations(rounds: u32, max: u32) -> Result<u32, Pkcs12Error> {
-    if rounds == 0 || rounds > max {
+fn check_iterations(rounds: u32, policy: &Pkcs12ImportPolicy) -> Result<u32, Pkcs12Error> {
+    if rounds == 0 || !(policy.min_iterations..=policy.max_iterations).contains(&rounds) {
         return Err(Pkcs12Error::IterationLimit);
     }
     Ok(rounds)

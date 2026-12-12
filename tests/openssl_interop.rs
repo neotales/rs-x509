@@ -203,7 +203,10 @@ mod pqc {
 #[cfg(feature = "pkcs12")]
 mod pfx {
     use super::*;
-    use neotales_x509::{KeyAlgorithm, Pkcs12, Pkcs12Builder, pkcs12::MIN_ITERATIONS};
+    use neotales_x509::{
+        KeyAlgorithm, Pkcs12, Pkcs12Builder, Pkcs12Error, Pkcs12ImportPolicy,
+        pkcs12::MIN_ITERATIONS,
+    };
 
     const PASSWORD: &str = "sésame-鍵-pfx-test";
     const PASS_ARG: &str = "pass:sésame-鍵-pfx-test";
@@ -232,7 +235,14 @@ mod pfx {
         let leaf = mid
             .issue(&server_profile(validity), &key.public_key())
             .unwrap();
-        let chain = [mid.certificate(), root.certificate()];
+        let extra = mid
+            .issue(
+                &server_profile(validity),
+                &PrivateKey::generate_p256().unwrap().public_key(),
+            )
+            .unwrap();
+        assert!(!extra.basic_constraints().is_some_and(|bc| bc.is_ca));
+        let chain = [mid.certificate(), root.certificate(), &extra];
         let dir = Scratch::new();
         check_openssl_import(&dir, &leaf, &key, &chain);
         check_openssl_export(&dir, &leaf, &key, &chain, PASS_ARG, PASSWORD);
@@ -385,9 +395,36 @@ mod pfx {
             args.push("-nomaciter"); // DEFAULT iteration, omitted from MacData.
         }
         let pfx = Zeroizing::new(openssl(&dir.0, &args, key_pem.as_bytes()));
-        let parsed = Pkcs12::from_der(&pfx, password).unwrap();
+        let parsed = if password.is_empty() {
+            let policy = Pkcs12ImportPolicy::strict();
+            assert!(matches!(
+                Pkcs12::from_der(&pfx, ""),
+                Err(Pkcs12Error::EmptyPassword)
+            ));
+            assert!(matches!(
+                Pkcs12::from_der_with_policy(&pfx, "", &policy.min_iterations(1)),
+                Err(Pkcs12Error::EmptyPassword)
+            ));
+            assert!(matches!(
+                Pkcs12::from_der_with_policy(&pfx, "", &policy.allow_empty_password(true)),
+                Err(Pkcs12Error::IterationLimit)
+            ));
+            Pkcs12::from_der_with_policy(
+                &pfx,
+                "",
+                &policy.allow_empty_password(true).min_iterations(1),
+            )
+            .unwrap()
+        } else {
+            Pkcs12::from_der(&pfx, password).unwrap()
+        };
         assert_eq!(parsed.certificate(), leaf);
-        assert!(parsed.ca_certificates().iter().eq(chain.iter().copied()));
+        assert!(
+            parsed
+                .additional_certificates()
+                .iter()
+                .eq(chain.iter().copied())
+        );
         assert_eq!(parsed.friendly_name(), Some(FRIENDLY_NAME));
         let verified = RequestBuilder::new(name("Recovered PFX key"))
             .sign(parsed.private_key())
