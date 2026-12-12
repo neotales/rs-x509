@@ -1,14 +1,14 @@
 #![forbid(unsafe_code)]
 
 //! Classical and post-quantum X.509 issuance and inspection, PKCS#10 requests,
-//! PEM, and opt-in SSH codecs.
+//! PEM, PKCS#12, and opt-in SSH codecs.
 //!
 //! Keep the `PrivateKey` when creating a request with `RequestBuilder`.
 //! Certificate authorities verify proof of possession, then supply an approved
 //! `CertificateBuilder` profile to `Issuer::issue_request`. Neither proof
 //! of possession nor a certificate signature check establishes trust.
 //! SSH conversion is available separately in the SSH modules.
-//! Default features are `pki`, `pem`, and `pqc`. To issue only classical
+//! Default features are `pki`, `pem`, `pqc`, and `pkcs12`. To issue only classical
 //! certificates, disable default features and enable `pki` and `pem`.
 //! `pqc` alone enables DER inspection and verification for ML-DSA-44, ML-DSA-65,
 //! and ML-DSA-87. Combine it with `pki` for key generation, RFC 9881 PKCS#8
@@ -84,7 +84,13 @@
 //! # fn main() {}
 //! ```
 
-#[cfg(all(doctest, feature = "pki", feature = "pem", feature = "pqc"))]
+#[cfg(all(
+    doctest,
+    feature = "pki",
+    feature = "pem",
+    feature = "pqc",
+    feature = "pkcs12"
+))]
 #[doc = include_str!("../README.md")]
 mod readme_doctests {}
 
@@ -96,6 +102,8 @@ pub(crate) mod der;
 pub mod openssh_cert;
 #[cfg(feature = "pem")]
 pub mod pem;
+#[cfg(feature = "pkcs12")]
+pub mod pkcs12;
 #[cfg(feature = "ssh-x509")]
 pub mod ssh;
 #[cfg(feature = "openssh-cert")]
@@ -125,6 +133,8 @@ pub use builder::{
 pub use builder::{CertificateBuilder, Issuer, PrivateKey, RequestBuilder};
 #[cfg(all(feature = "openssh-cert", feature = "inspect"))]
 pub use openssh_cert::OpenSshCertError;
+#[cfg(feature = "pkcs12")]
+pub use pkcs12::{Pkcs12, Pkcs12Builder, Pkcs12Error};
 #[cfg(feature = "ssh-x509")]
 pub use ssh::SshX509Error;
 #[cfg(feature = "ssh-keypair")]

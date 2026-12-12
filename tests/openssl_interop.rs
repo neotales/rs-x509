@@ -1,4 +1,4 @@
-//! Independent OpenSSL checks for RFC 5280 chains and PKCS#10 exchange.
+//! Independent OpenSSL checks for RFC 5280 chains, PKCS#10, and PKCS#12.
 #![cfg(all(unix, feature = "pki", feature = "pem"))]
 
 use std::{
@@ -21,7 +21,7 @@ mod pqc {
     use super::*;
     use neotales_x509::KeyAlgorithm;
 
-    fn mldsa_available() -> bool {
+    pub(super) fn mldsa_available() -> bool {
         if !available() {
             return false;
         }
@@ -197,6 +197,204 @@ mod pqc {
             &[],
         );
         assert_eq!(str::from_utf8(&output).unwrap().trim(), "enrolled.pem: OK");
+    }
+}
+
+#[cfg(feature = "pkcs12")]
+mod pfx {
+    use super::*;
+    use neotales_x509::{KeyAlgorithm, Pkcs12, Pkcs12Builder, pkcs12::MIN_ITERATIONS};
+
+    const PASSWORD: &str = "sésame-鍵-pfx-test";
+    const PASS_ARG: &str = "pass:sésame-鍵-pfx-test";
+    const FRIENDLY_NAME: &str = "sérvice-鍵.example";
+
+    #[test]
+    fn exchanges_p256_pfx_with_intermediate_and_root() {
+        if !available() {
+            return;
+        }
+        let validity = window();
+        let root_key = PrivateKey::generate_p256().unwrap();
+        let root = CertificateBuilder::root_ca(name("PFX Root"), validity)
+            .self_sign(&root_key)
+            .unwrap();
+        let root = Issuer::new(root, root_key).unwrap();
+        let mid_key = PrivateKey::generate_p256().unwrap();
+        let mid = root
+            .issue(
+                &CertificateBuilder::intermediate_ca(name("PFX Intermediate"), validity, Some(0)),
+                &mid_key.public_key(),
+            )
+            .unwrap();
+        let mid = Issuer::new(mid, mid_key).unwrap();
+        let key = PrivateKey::generate_p256().unwrap();
+        let leaf = mid
+            .issue(&server_profile(validity), &key.public_key())
+            .unwrap();
+        let chain = [mid.certificate(), root.certificate()];
+        let dir = Scratch::new();
+        check_openssl_import(&dir, &leaf, &key, &chain);
+        check_openssl_export(&dir, &leaf, &key, &chain, PASS_ARG, PASSWORD);
+        check_openssl_export(&dir, &leaf, &key, &chain, "pass:", "");
+    }
+
+    #[test]
+    fn openssl_extracts_ed25519_and_rsa_pfx() {
+        if !available() {
+            return;
+        }
+        for algorithm in [KeyAlgorithm::Ed25519, KeyAlgorithm::Rsa { bits: 2048 }] {
+            let (key, leaf) = leaf(algorithm);
+            check_openssl_import(&Scratch::new(), &leaf, &key, &[]);
+        }
+    }
+
+    #[cfg(feature = "pqc")]
+    #[test]
+    fn exchanges_mldsa65_pfx() {
+        if !super::pqc::mldsa_available() {
+            return;
+        }
+        let (key, leaf) = leaf(KeyAlgorithm::MlDsa65);
+        let dir = Scratch::new();
+        check_openssl_import(&dir, &leaf, &key, &[]);
+        check_openssl_export(&dir, &leaf, &key, &[], PASS_ARG, PASSWORD);
+    }
+
+    fn server_profile(validity: Validity) -> CertificateBuilder {
+        CertificateBuilder::tls_server(
+            name("pfx.example"),
+            [SubjectAltName::Dns("pfx.example".into())],
+            validity,
+        )
+    }
+
+    fn leaf(algorithm: KeyAlgorithm) -> (PrivateKey, Certificate) {
+        let key = PrivateKey::generate(algorithm).unwrap();
+        let cert = server_profile(window()).self_sign(&key).unwrap();
+        (key, cert)
+    }
+
+    fn check_openssl_import(
+        dir: &Scratch,
+        leaf: &Certificate,
+        key: &PrivateKey,
+        chain: &[&Certificate],
+    ) {
+        let pfx = Pkcs12Builder::new(leaf, key)
+            .unwrap()
+            .chain(chain.iter().copied())
+            .friendly_name(FRIENDLY_NAME)
+            .iterations(MIN_ITERATIONS)
+            .build(PASSWORD)
+            .unwrap();
+        let info = openssl_output(
+            &dir.0,
+            &["pkcs12", "-passin", PASS_ARG, "-info", "-noout"],
+            &pfx,
+        );
+        let info = str::from_utf8(&info.stderr).unwrap();
+        assert!(
+            info.to_ascii_lowercase()
+                .contains("mac: sha256, iteration 2048"),
+            "{info}"
+        );
+        for line in ["PKCS7 Encrypted data", "Shrouded Keybag"] {
+            assert!(
+                info.lines().any(|entry| {
+                    entry.starts_with(line)
+                        && entry.contains(
+                            "PBES2, PBKDF2, AES-256-CBC, Iteration 2048, PRF hmacWithSHA256",
+                        )
+                }),
+                "{info}"
+            );
+        }
+        let extracted = Zeroizing::new(openssl(
+            &dir.0,
+            &["pkcs12", "-passin", PASS_ARG, "-nodes"],
+            &pfx,
+        ));
+        let certs: Vec<_> = pem_blocks(&extracted, "CERTIFICATE")
+            .map(|pem| Certificate::from_pem(pem).unwrap())
+            .collect();
+        assert!(
+            certs
+                .iter()
+                .eq(std::iter::once(leaf).chain(chain.iter().copied()))
+        );
+        let mut keys = pem_blocks(&extracted, "PRIVATE KEY");
+        let spki = openssl(
+            &dir.0,
+            &["pkey", "-pubout", "-outform", "DER"],
+            keys.next().unwrap().as_bytes(),
+        );
+        assert!(keys.next().is_none());
+        assert_eq!(spki, key.public_key().as_spki_der());
+    }
+
+    fn pem_blocks<'a>(pem: &'a [u8], label: &str) -> impl Iterator<Item = &'a str> {
+        let start = format!("-----BEGIN {label}-----");
+        let end = format!("-----END {label}-----");
+        // OpenSSL's bag-attribute display can contain non-UTF-8 bytes. The
+        // PEM blocks themselves are ASCII; do not copy the private-key block.
+        pem.split(|&byte| byte == b'\n').filter_map(move |line| {
+            if line != start.as_bytes() {
+                return None;
+            }
+            let offset = line.as_ptr().addr() - pem.as_ptr().addr();
+            let body = &pem[offset..];
+            let end_offset = body
+                .windows(end.len())
+                .position(|window| window == end.as_bytes())
+                .unwrap()
+                + end.len();
+            Some(str::from_utf8(&body[..end_offset]).unwrap())
+        })
+    }
+
+    fn check_openssl_export(
+        dir: &Scratch,
+        leaf: &Certificate,
+        key: &PrivateKey,
+        chain: &[&Certificate],
+        pass_arg: &str,
+        password: &str,
+    ) {
+        let key_pem = key.to_pkcs8_pem().unwrap();
+        dir.write_cert("pfx-leaf.pem", leaf);
+        let mut args = vec![
+            "pkcs12",
+            "-export",
+            "-in",
+            "pfx-leaf.pem",
+            "-inkey",
+            "/dev/stdin",
+            "-passout",
+            pass_arg,
+            "-name",
+            FRIENDLY_NAME,
+        ];
+        if !chain.is_empty() {
+            let chain_pem: String = chain.iter().map(|cert| cert.to_pem().unwrap()).collect();
+            fs::write(dir.0.join("pfx-chain.pem"), chain_pem).unwrap();
+            args.extend(["-certfile", "pfx-chain.pem"]);
+        }
+        if password.is_empty() {
+            args.push("-nomaciter"); // DEFAULT iteration, omitted from MacData.
+        }
+        let pfx = Zeroizing::new(openssl(&dir.0, &args, key_pem.as_bytes()));
+        let parsed = Pkcs12::from_der(&pfx, password).unwrap();
+        assert_eq!(parsed.certificate(), leaf);
+        assert!(parsed.ca_certificates().iter().eq(chain.iter().copied()));
+        assert_eq!(parsed.friendly_name(), Some(FRIENDLY_NAME));
+        let verified = RequestBuilder::new(name("Recovered PFX key"))
+            .sign(parsed.private_key())
+            .unwrap()
+            .verify_signature()
+            .unwrap();
+        assert!(verified.public_key().same_key(&key.public_key()));
     }
 }
 

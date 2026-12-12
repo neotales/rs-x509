@@ -406,6 +406,7 @@ dependencies = [
  "ctr",
  "ed25519-dalek",
  "getrandom",
+ "hmac",
  "ml-dsa",
  "module-lattice",
  "p256",

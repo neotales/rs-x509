@@ -11,7 +11,8 @@ Run `RUSTDOCFLAGS="-D warnings" cargo doc --all-features --no-deps`.
 
 Check the feature matrix using `cargo check --no-default-features` and
 `cargo check --no-default-features --features FEATURE` for each of `pem`,
-`inspect`, `pqc`, `pki`, `pki,pem`, `openssh-bcrypt`, `openssh-cert`, `ssh-mldsa`,
+`inspect`, `pqc`, `pki`, `pki,pem`, `pkcs12`, `pki,pem,pkcs12`,
+`openssh-bcrypt`, `openssh-cert`, `ssh-mldsa`,
 `ssh-x509`, `ssh-keypair`, `openssh-cert,inspect`, and `ssh-compat`. Also run
 `cargo check` for the default features.
 
@@ -20,3 +21,7 @@ on `PATH`. Set `NEOTALES_REQUIRE_OPENSSL_PQC=1` with OpenSSL 4.0.3 to require
 ML-DSA interoperability. A signature check does not validate an X.509 path or
 authorize an OpenSSH identity. Keep the RFC 6187 codec separate from the
 legacy wire format.
+
+The default `pkcs12` feature uses the shared DER codec. Verify the PFX MAC
+before decrypting any safe or key. Do not add legacy encryption or MAC
+algorithms.

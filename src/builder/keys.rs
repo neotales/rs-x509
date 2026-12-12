@@ -27,12 +27,11 @@ use super::{
 };
 use crate::der::{
     EC_OID, ED25519_OID, P256_CURVE_OID, P384_CURVE_OID, P521_CURVE_OID, RSA_OID, has_tag,
-    parse_algorithm_identifier,
 };
 #[cfg(feature = "pki")]
 use crate::der::{
-    write_bit_string, write_constructed, write_integer_unsigned, write_octet_string,
-    write_octet_string_with, write_oid, write_sequence, write_tlv,
+    parse_algorithm_identifier, write_bit_string, write_constructed, write_integer_unsigned,
+    write_octet_string, write_octet_string_with, write_oid, write_sequence, write_tlv,
 };
 #[cfg(feature = "pem")]
 use crate::pem;

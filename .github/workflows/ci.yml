@@ -83,6 +83,8 @@ jobs:
           cargo check --no-default-features --features pqc
           cargo check --no-default-features --features pki
           cargo check --no-default-features --features pki,pem
+          cargo check --no-default-features --features pkcs12
+          cargo check --no-default-features --features pki,pem,pkcs12
           cargo check
           cargo check --no-default-features --features openssh-bcrypt
           cargo check --no-default-features --features openssh-cert
