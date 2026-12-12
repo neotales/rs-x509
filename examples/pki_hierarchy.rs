@@ -1,5 +1,7 @@
-//! Issue a private hierarchy and print public certificate information.
+//! Issue a private hierarchy, export PEM and PFX, and print public certificate information.
 
+#[cfg(feature = "pkcs12")]
+use neotales_x509::Pkcs12Builder;
 use neotales_x509::{
     CertificateBuilder, CertificateChain, DistinguishedName, Issuer, PrivateKey, SubjectAltName,
     Validity,
@@ -62,12 +64,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "Authority key identifier: {:?}",
         server.authority_key_identifier()
     );
-    let chain = CertificateChain::new(vec![
-        server,
-        intermediate.certificate().clone(),
-        root.certificate().clone(),
-    ])?;
+    #[cfg(feature = "pkcs12")]
+    {
+        // Use a strong, unique passphrase for any bundle you keep.
+        let pfx = Pkcs12Builder::new(&server, &server_key)?
+            .chain([intermediate.certificate(), root.certificate()])
+            .friendly_name("service.example")
+            .build("example-only-passphrase")?;
+        println!("Encoded PFX: {} bytes", pfx.len());
+    }
+    let chain = CertificateChain::new(vec![server, intermediate.certificate().clone()])?;
     println!("Certificates after the leaf: {}", chain.after_leaf().len());
     println!("{}", chain.to_pem()?);
+    println!(
+        "Root CA PEM for trust configuration:\n{}",
+        root.certificate().to_pem()?
+    );
     Ok(())
 }

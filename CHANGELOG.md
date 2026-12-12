@@ -17,12 +17,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Added RFC 9881 ML-DSA-44, ML-DSA-65, and ML-DSA-87 certificate and CSR signing and inspection. The `pqc` feature also supports verification without `pki`.
 - ML-DSA PKCS#8 imports accept seed-only, expanded-only, and combined keys. Export uses seed-only when a seed is available and expanded-only otherwise.
 - Added `oids::ML_KEM_*_ALGORITHM_IDENTIFIER` re-exports as aliases for the existing RFC 9935 constants. They do not add ML-KEM key operations.
+- Added `Pkcs12Builder` and `Pkcs12` for PFX export and import with PBKDF2-HMAC-SHA256, AES-256-CBC, and a SHA-256 MAC. The README and PKI hierarchy example show both PEM and PFX export.
 
 ### Changed
 
 - OpenSSH bcrypt derivation returns `Zeroizing<Vec<u8>>` and defaults to 4,096 rounds and 8,192 total blocks (`rounds × ceil(output_len / 32)`). `derive_key_with_max_rounds` retains the default block limit; `derive_key_with_limits` configures both for trusted offline data. SSH key-pair import reports `KdfWorkLimitExceeded` separately from a decryption failure.
 - PEM accepts LF and CRLF with ASCII whitespace only. Invalid requested labels and mismatched input labels are distinct errors.
-- Defaults are `pki`, `pem`, and `pqc`. For classical-only issuance, enable `pki` and `pem` without default features. docs.rs builds all features.
+- Defaults are `pki`, `pem`, `pqc`, and `pkcs12`. For classical-only issuance without PFX support, enable `pki` and `pem` without default features. docs.rs builds all features.
 - Updated CI scripts to VaelJS 0.0.0-alpha.15 and replaced the tag check's TOML parser with Cargo metadata.
 - `ssh_keypair_to_x509` returns shared certificate and key types with explicit exports. This crate no longer depends on `rcgen`, `ring`, or `x509-parser`.
 
@@ -36,6 +37,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Bound certificate and CSR object counts and the size of signed output before signing. Reject requests containing PKCS#9 `challengePassword`. Use zeroizing buffers for Ed25519 PKCS#8 import and export.
 - Enforce subject key-family Key Usage, a sole and critical `timeStamping` EKU, and stricter SAN, AIA, and CRL distribution point syntax.
 - Reject inconsistent expanded-only ML-DSA keys, noncanonical PKCS#8 attributes, and imported certificates that violate the RFC 9881 subject-key profile.
+- Authenticate PFX input before decryption, bound DER size and KDF work, and reject legacy protection algorithms and certificate-key mismatches.
 - Validate RFC 6187 leaf key contents, matching certificate signature identifiers, and OCSP status/response framing. Legacy SHA-1 RSA selection is explicit.
 - Manual release dispatch checks and dry-runs only, including when dispatched on a tag.
 
