@@ -3,9 +3,7 @@ use std::{fmt, sync::Arc};
 #[cfg(feature = "pki")]
 use p256::elliptic_curve::rand_core::{TryCryptoRng, TryRng};
 #[cfg(feature = "pki")]
-use p256::pkcs8::{
-    DecodePrivateKey as _, EncodePrivateKey as _, EncodePublicKey as _, PrivateKeyInfoRef,
-};
+use p256::pkcs8::{EncodePublicKey as _, PrivateKeyInfoRef};
 use rsa::signature::hazmat::PrehashVerifier as _;
 #[cfg(feature = "pki")]
 use rsa::signature::{Signer as _, hazmat::PrehashSigner as _};
@@ -28,7 +26,7 @@ use crate::der::{
 #[cfg(feature = "pki")]
 use crate::der::{
     write_bit_string, write_constructed, write_integer_unsigned, write_octet_string,
-    write_octet_string_with, write_oid, write_sequence,
+    write_octet_string_with, write_oid, write_sequence, write_tlv,
 };
 #[cfg(feature = "pem")]
 use crate::pem;
@@ -95,7 +93,10 @@ pub(crate) enum PrivateMaterial {
 }
 
 #[cfg(feature = "pki")]
-/// Caller-owned signing key. Backend secret material is wiped on drop.
+/// Caller-owned signing key. Crate-owned secret buffers are wiped on drop.
+///
+/// The underlying RSA, ECDSA, and nonce-generation backends can leave secret
+/// arithmetic or nonce state in stack or heap buffers outside this crate's control.
 ///
 /// It is not cloneable or comparable. Unencrypted PKCS#8 export is explicit;
 /// the caller must protect any copies it makes.
@@ -220,14 +221,20 @@ impl PrivateKey {
     /// # Errors
     /// Rejects malformed, inconsistent, unsupported, or out-of-policy keys.
     pub fn from_pkcs8_der(der: &[u8]) -> Result<Self, BuilderError> {
-        wire::document(der).map_err(|_| BuilderError::InvalidKey)?;
+        let invalid = |_| BuilderError::InvalidKey;
+        let mut fields = wire::document(der).map_err(invalid)?.content;
+        let version = wire::take(&mut fields, 0, 2, false).map_err(invalid)?;
+        let (oid, params) = parse_algorithm_identifier(wire::seq(&mut fields).map_err(invalid)?)
+            .map_err(|()| BuilderError::InvalidKey)?;
+        if oid == ED25519_OID {
+            if params.is_some() {
+                return Err(BuilderError::InvalidKey);
+            }
+            return import_ed25519(version.content, fields);
+        }
         let info = PrivateKeyInfoRef::try_from(der).map_err(|_| BuilderError::InvalidKey)?;
         let mut inner_public = None;
         let material = match info.algorithm.oid.as_bytes() {
-            ED25519_OID if info.algorithm.parameters.is_none() => PrivateMaterial::Ed25519(
-                ed25519_dalek::SigningKey::from_pkcs8_der(der)
-                    .map_err(|_| BuilderError::InvalidKey)?,
-            ),
             EC_OID => {
                 let curve = info
                     .algorithm
@@ -277,7 +284,19 @@ impl PrivateKey {
         let (public, spki) = match &material {
             PrivateMaterial::Ed25519(key) => {
                 let public = key.verifying_key();
-                (PublicMaterial::Ed25519(public), public.to_public_key_der())
+                let mut der = Vec::with_capacity(44);
+                write_sequence(&mut der, |out| {
+                    out.extend_from_slice(crate::ED25519_ALGORITHM_IDENTIFIER);
+                    write_bit_string(out, public.as_bytes());
+                });
+                return Ok(Self {
+                    public: PublicKey::with_bits(
+                        PublicMaterial::Ed25519(public),
+                        der,
+                        public.as_bytes(),
+                    ),
+                    material,
+                });
             }
             PrivateMaterial::P256(key) => {
                 let public = key.verifying_key();
@@ -334,36 +353,27 @@ impl PrivateKey {
     /// # Errors
     /// Returns [`BuilderError::Encoding`] if the backend cannot encode the key.
     pub fn to_pkcs8_der(&self) -> Result<Zeroizing<Vec<u8>>, BuilderError> {
-        let doc = match &self.material {
-            PrivateMaterial::Ed25519(key) => key.to_pkcs8_der(),
-            PrivateMaterial::P256(key) => {
-                return Ok(export_ec(
-                    P256_CURVE_OID,
-                    &Zeroizing::new(key.to_bytes()),
-                    key.verifying_key().to_sec1_point(false).as_bytes(),
-                ));
-            }
-            PrivateMaterial::P384(key) => {
-                return Ok(export_ec(
-                    P384_CURVE_OID,
-                    &Zeroizing::new(key.to_bytes()),
-                    key.verifying_key().to_sec1_point(false).as_bytes(),
-                ));
-            }
-            PrivateMaterial::P521(key) => {
-                return Ok(export_ec(
-                    P521_CURVE_OID,
-                    &Zeroizing::new(key.to_bytes()),
-                    key.verifying_key().to_sec1_point(false).as_bytes(),
-                ));
-            }
-            PrivateMaterial::Rsa(key) => {
-                return Ok(rsa_components::encode_pkcs8(key)
-                    .map_err(|_| BuilderError::Encoding)?
-                    .to_bytes());
-            }
-        };
-        Ok(doc.map_err(|_| BuilderError::Encoding)?.to_bytes())
+        Ok(match &self.material {
+            PrivateMaterial::Ed25519(key) => export_ed25519(key),
+            PrivateMaterial::P256(key) => export_ec(
+                P256_CURVE_OID,
+                &Zeroizing::new(key.to_bytes()),
+                key.verifying_key().to_sec1_point(false).as_bytes(),
+            ),
+            PrivateMaterial::P384(key) => export_ec(
+                P384_CURVE_OID,
+                &Zeroizing::new(key.to_bytes()),
+                key.verifying_key().to_sec1_point(false).as_bytes(),
+            ),
+            PrivateMaterial::P521(key) => export_ec(
+                P521_CURVE_OID,
+                &Zeroizing::new(key.to_bytes()),
+                key.verifying_key().to_sec1_point(false).as_bytes(),
+            ),
+            PrivateMaterial::Rsa(key) => rsa_components::encode_pkcs8(key)
+                .map_err(|_| BuilderError::Encoding)?
+                .to_bytes(),
+        })
     }
 
     /// Exports unencrypted PKCS#8 PEM in a zeroizing buffer.
@@ -373,6 +383,17 @@ impl PrivateKey {
     #[cfg(feature = "pem")]
     pub fn to_pkcs8_pem(&self) -> Result<Zeroizing<String>, BuilderError> {
         Ok(pem::encode_zeroizing("PRIVATE KEY", &self.to_pkcs8_der()?)?)
+    }
+
+    pub(super) fn max_signature_len(&self) -> usize {
+        match self.algorithm() {
+            KeyAlgorithm::Ed25519 => 64,
+            // Maximum DER SEQUENCE of two positive scalar INTEGERs.
+            KeyAlgorithm::EcdsaP256 => 72,
+            KeyAlgorithm::EcdsaP384 => 104,
+            KeyAlgorithm::EcdsaP521 => 139,
+            KeyAlgorithm::Rsa { bits } => bits.div_ceil(8),
+        }
     }
 
     pub(super) fn sign(
@@ -660,6 +681,55 @@ fn spki_fields(der: &[u8]) -> Result<SpkiFields<'_>, BuilderError> {
         Ok::<_, crate::der::DerError>((oid, params, bits))
     };
     parse().map_err(|_| BuilderError::InvalidKey)
+}
+
+#[cfg(feature = "pki")]
+fn import_ed25519(version: &[u8], mut fields: &[u8]) -> Result<PrivateKey, BuilderError> {
+    let invalid = |_| BuilderError::InvalidKey;
+    let private = wire::take(&mut fields, 0, 4, false).map_err(invalid)?;
+    let seed: &[u8; 32] = wire::unwrapped(private.content, 4, false)
+        .map_err(invalid)?
+        .try_into()
+        .map_err(|_| BuilderError::InvalidKey)?;
+    if fields.first() == Some(&0xa0) {
+        // Optional IMPLICIT attributes precede the public key.
+        wire::take(&mut fields, 2, 0, true).map_err(invalid)?;
+    }
+    let public = match version {
+        [0] => None,
+        [1] => {
+            let bits = wire::take(&mut fields, 2, 1, false).map_err(invalid)?;
+            let [0, public @ ..] = bits.content else {
+                return Err(BuilderError::InvalidKey);
+            };
+            Some(public)
+        }
+        _ => return Err(BuilderError::InvalidKey),
+    };
+    wire::finish(fields).map_err(invalid)?;
+    let seed = Zeroizing::new(*seed);
+    let key = ed25519_dalek::SigningKey::from_bytes(&seed);
+    if public.is_some_and(|bytes| bytes != key.verifying_key().as_bytes()) {
+        return Err(BuilderError::InvalidKey);
+    }
+    PrivateKey::from_material(PrivateMaterial::Ed25519(key))
+}
+
+#[cfg(feature = "pki")]
+fn export_ed25519(key: &ed25519_dalek::SigningKey) -> Zeroizing<Vec<u8>> {
+    // RFC 8410 OneAsymmetricKey v2. Reserve before copying the seed so the
+    // allocation never grows while it contains secret bytes.
+    let mut out = Zeroizing::new(Vec::with_capacity(96));
+    let seed = Zeroizing::new(key.to_bytes());
+    write_sequence(&mut out, |out| {
+        write_integer_unsigned(out, &[1]);
+        out.extend_from_slice(crate::ED25519_ALGORITHM_IDENTIFIER);
+        write_octet_string_with(out, |out| write_octet_string(out, seed.as_slice()));
+        let mut public = [0; 33]; // zero unused bits, then the encoded point
+        public[1..].copy_from_slice(key.verifying_key().as_bytes());
+        write_tlv(out, 0x81, &public);
+    });
+    out
 }
 
 #[cfg(feature = "pki")]

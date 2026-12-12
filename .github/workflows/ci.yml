@@ -26,6 +26,8 @@ jobs:
     name: ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
+    env:
+      NEOTALES_REQUIRE_OPENSSL: "1"
     strategy:
       fail-fast: false
       matrix:
@@ -63,6 +65,7 @@ jobs:
           cargo check --no-default-features --features ssh-mldsa
           cargo check --no-default-features --features ssh-x509
           cargo check --no-default-features --features ssh-keypair
+          cargo check --no-default-features --features openssh-cert,inspect
 
       - name: Documentation
         env:

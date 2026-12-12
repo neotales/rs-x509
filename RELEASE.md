@@ -11,13 +11,14 @@ crate only if `Cargo.toml` says `version = "0.3.1"`. The `version` job fails the
 run otherwise, so a tag can never publish a version that differs from what is in
 the tree.
 
-Bump the version, commit, push, then tag that commit:
+After bumping and committing the version, check the package and tag that commit.
+Replace `X.Y.Z` with the version from the manifest:
 
 ```sh
-cargo publish --dry-run
-git tag v0.3.1
+cargo publish --dry-run --locked
+git tag -a vX.Y.Z -m "vX.Y.Z"
 git push origin dev
-git push origin v0.3.1
+git push origin vX.Y.Z
 ```
 
 ## First publish of a new crate
@@ -59,12 +60,13 @@ at `~/work/rs/README.STYLE.md` and is not part of this crate.
    purpose, so run `cargo build` and commit the updated lockfile with it. The
    lockfile is what the scheduled audit checks.
 2. Push the commit.
-3. Tag it `vX.Y.Z` and push the tag.
-4. The workflow runs the checks, then `cargo publish --dry-run`, then publishes
+3. Create an annotated `vX.Y.Z` tag and push it. Restrict creation of `v*` tags
+   to authorized release operators using repository tag protection.
+4. The workflow runs the checks, then `cargo publish --dry-run --locked`, then publishes
    with a token minted for that run.
 
 A manual run, `workflow_dispatch`, runs the checks and the dry run only. It
-never publishes, whatever branch it is started from.
+never publishes, even when started from a release tag.
 
 After the token-based first release is done, switch the crate to Trusted
 Publishing Only mode on crates.io. That rejects token publishes everywhere, so

@@ -100,7 +100,8 @@ fn seed() -> [u8; 32] {
 /// parsed back rather than trusted, because a conversion that produced an
 /// unreadable certificate would otherwise be reported as a success.
 fn validity_window(der: &[u8]) -> Result<(u64, u64), OpenSshCertError> {
-    let blob = openssh_cert::x509_to_openssh_certificate(der, &request(), &seed())?;
+    let blob =
+        openssh_cert::sign_openssh_certificate_from_unvalidated_x509(der, &request(), &seed())?;
     let certificate = openssh_cert::parse_untrusted_embedded_key(&blob)
         .expect("a certificate this crate signed parses");
     let fields = certificate.certificate();
@@ -365,26 +366,26 @@ fn refuses_out_of_policy_nonces_options_and_metadata_before_signing() {
     for length in [0, 15, 1025] {
         request.nonce = Some(vec![1; length]);
         assert_eq!(
-            openssh_cert::x509_to_openssh_certificate(der, &request, &seed()),
+            openssh_cert::sign_openssh_certificate_from_unvalidated_x509(der, &request, &seed()),
             Err(OpenSshCertError::InvalidCertificate)
         );
     }
     request.nonce = None;
     request.extensions = vec![("z".into(), vec![]), ("a".into(), vec![])];
     assert_eq!(
-        openssh_cert::x509_to_openssh_certificate(der, &request, &seed()),
+        openssh_cert::sign_openssh_certificate_from_unvalidated_x509(der, &request, &seed()),
         Err(OpenSshCertError::InvalidCertificate)
     );
     request.extensions.clear();
     request.critical_options = vec![("z".into(), vec![]), ("z".into(), vec![])];
     assert_eq!(
-        openssh_cert::x509_to_openssh_certificate(der, &request, &seed()),
+        openssh_cert::sign_openssh_certificate_from_unvalidated_x509(der, &request, &seed()),
         Err(OpenSshCertError::InvalidCertificate)
     );
     request.critical_options.clear();
     request.key_id = "a".repeat(neotales_x509::ssh_cert::MAX_CERTIFICATE_BYTES);
     assert_eq!(
-        openssh_cert::x509_to_openssh_certificate(der, &request, &seed()),
+        openssh_cert::sign_openssh_certificate_from_unvalidated_x509(der, &request, &seed()),
         Err(OpenSshCertError::LimitExceeded)
     );
 }

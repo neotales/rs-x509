@@ -79,6 +79,10 @@
 //! # fn main() {}
 //! ```
 
+#[cfg(all(doctest, feature = "pki", feature = "pem", feature = "ssh-x509"))]
+#[doc = include_str!("../README.md")]
+mod readme_doctests {}
+
 #[cfg(feature = "inspect")]
 pub mod builder;
 #[cfg(any(feature = "inspect", feature = "pem", feature = "ssh-x509"))]

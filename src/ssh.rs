@@ -151,7 +151,8 @@ fn decode_legacy<'a>(
 
 fn legacy_algorithm(der: &[u8]) -> Result<&'static str, SshX509Error> {
     check_size(der.len(), MAX_LEGACY_CERTIFICATE)?;
-    match certificate_key_type(der)?.0 {
+    let (oid, parameters, _) = spki_parts(certificate_spki(der, false)?)?;
+    match key_type_for_algorithm(oid, parameters)? {
         name @ (RSA_SSH_KEY_TYPE | P256_SSH_KEY_TYPE | ED25519_SSH_KEY_TYPE) => Ok(name),
         _ => Err(SshX509Error::UnsupportedAlgorithm),
     }
@@ -195,16 +196,19 @@ impl Rfc6187Chain {
 
     /// Builds a chain without OCSP, choosing the RFC algorithm from the leaf.
     ///
+    /// RSA defaults to `x509v3-rsa2048-sha256` and requires at least 2048 bits.
+    /// Use [`Self::new`] to select a legacy SHA-1 RSA algorithm explicitly.
+    ///
     /// # Errors
     /// Rejects unsupported leaf keys, malformed certificates, or exceeded limits.
     pub fn from_certificates(certificates: Vec<Vec<u8>>) -> Result<Self, SshX509Error> {
         let leaf = certificates.first().ok_or(SshX509Error::InvalidWire)?;
         check_size(leaf.len(), MAX_WIRE)?;
-        let (key_type, bits) = certificate_key_type(leaf)?;
-        let algorithm = if key_type == RSA_SSH_KEY_TYPE && rsa_modulus_at_least_2048(bits) {
-            RSA_SHA256_KEY_TYPE
-        } else {
-            counted_algorithm(key_type)?
+        let (key_type, rsa_bits) = validated_leaf_key(leaf)?;
+        let algorithm = match rsa_bits {
+            Some(2048..) => RSA_SHA256_KEY_TYPE,
+            Some(_) => return Err(SshX509Error::AlgorithmMismatch),
+            None => counted_algorithm(key_type)?,
         };
         chain_size::<_, &[u8]>(algorithm, &certificates, &[])?;
         validate_intermediates(&certificates[1..])?;
@@ -369,9 +373,9 @@ fn validate_chain(
     certificates: &[impl AsRef<[u8]>],
     ocsp: &[impl AsRef<[u8]>],
 ) -> Result<(), SshX509Error> {
-    let (key_type, bits) = certificate_key_type(certificates[0].as_ref())?;
+    let (key_type, rsa_bits) = validated_leaf_key(certificates[0].as_ref())?;
     let compatible = match algorithm {
-        RSA_SHA256_KEY_TYPE => key_type == RSA_SSH_KEY_TYPE && rsa_modulus_at_least_2048(bits),
+        RSA_SHA256_KEY_TYPE => matches!(rsa_bits, Some(2048..)),
         RSA_COMPAT_KEY_TYPE => key_type == RSA_SSH_KEY_TYPE,
         _ => algorithm == key_type,
     };
@@ -387,38 +391,48 @@ fn validate_chain(
 
 fn validate_intermediates(certificates: &[impl AsRef<[u8]>]) -> Result<(), SshX509Error> {
     for certificate in certificates {
-        let spki = certificate_spki(certificate.as_ref())?;
+        let spki = certificate_spki(certificate.as_ref(), true)?;
         spki_parts(spki)?;
     }
     Ok(())
 }
 
-fn rsa_modulus_at_least_2048(bits: &[u8]) -> bool {
-    let Ok(sequence) = validated_tlv(bits) else {
-        return false;
-    };
+fn rsa_modulus_bits(bits: &[u8]) -> Result<usize, SshX509Error> {
+    let invalid = SshX509Error::InvalidCertificate;
+    // Bound RSA integers before walking the inner DER. 16384-bit modulus
+    // plus a sign octet, exponent and the DER headers.
+    if bits.len() > 2080 {
+        return Err(invalid);
+    }
+    let sequence = validated_tlv(bits).map_err(|_| invalid)?;
     if !has_tag(sequence, 0, TAG_SEQUENCE, true) {
-        return false;
+        return Err(invalid);
     }
     let mut fields = sequence.content;
-    let Ok(modulus) = next_tlv(&mut fields) else {
-        return false;
-    };
-    let Ok(exponent) = next_tlv(&mut fields) else {
-        return false;
-    };
-    if !has_tag(modulus, 0, TAG_INTEGER, false)
-        || !has_tag(exponent, 0, TAG_INTEGER, false)
-        || !fields.is_empty()
-        || modulus.content.first().is_none_or(|byte| byte & 0x80 != 0)
+    let modulus = positive_integer(next_tlv(&mut fields).map_err(|()| invalid)?)?;
+    let exponent = positive_integer(next_tlv(&mut fields).map_err(|()| invalid)?)?;
+    if !fields.is_empty()
+        || modulus.len() > 2048
+        || exponent.len() > 5
+        || modulus.last().is_none_or(|&byte| byte & 1 == 0)
+        || exponent.last().is_none_or(|&byte| byte & 1 == 0)
+        || exponent == [1]
+        || (exponent.len(), exponent) >= (modulus.len(), modulus)
     {
-        return false;
+        return Err(invalid);
     }
-    let magnitude = modulus
-        .content
-        .strip_prefix(&[0])
-        .unwrap_or(modulus.content);
-    magnitude.len() > 256 || (magnitude.len() == 256 && magnitude[0] & 0x80 != 0)
+    Ok(modulus.len() * 8 - modulus[0].leading_zeros() as usize)
+}
+
+fn positive_integer(value: Tlv<'_>) -> Result<&[u8], SshX509Error> {
+    if has_tag(value, 0, TAG_INTEGER, false) {
+        match value.content {
+            [0, first, ..] if first & 0x80 != 0 => return Ok(&value.content[1..]),
+            [first, ..] if *first != 0 && first & 0x80 == 0 => return Ok(value.content),
+            _ => {}
+        }
+    }
+    Err(SshX509Error::InvalidCertificate)
 }
 
 fn validate_ocsp_response(der: &[u8]) -> Result<(), SshX509Error> {
@@ -430,6 +444,9 @@ fn validate_ocsp_response(der: &[u8]) -> Result<(), SshX509Error> {
     let mut fields = sequence.content;
     let status = next_tlv(&mut fields).map_err(|()| invalid)?;
     if !has_tag(status, 0, 10, false) || !matches!(status.content, [0 | 1 | 2 | 3 | 5 | 6]) {
+        return Err(invalid);
+    }
+    if (status.content == [0]) == fields.is_empty() {
         return Err(invalid);
     }
     if !fields.is_empty() {
@@ -494,12 +511,39 @@ impl From<WireError> for SshX509Error {
     }
 }
 
-fn certificate_key_type(certificate_der: &[u8]) -> Result<(&'static str, &[u8]), SshX509Error> {
-    let (oid, parameters, bits) = spki_parts(certificate_spki(certificate_der)?)?;
-    Ok((key_type_for_algorithm(oid, parameters)?, bits))
+fn validated_leaf_key(
+    certificate_der: &[u8],
+) -> Result<(&'static str, Option<usize>), SshX509Error> {
+    let (oid, parameters, bits) = spki_parts(certificate_spki(certificate_der, true)?)?;
+    let key_type = key_type_for_algorithm(oid, parameters)?;
+    let invalid = SshX509Error::InvalidCertificate;
+    match key_type {
+        RSA_SSH_KEY_TYPE => return Ok((key_type, Some(rsa_modulus_bits(bits)?))),
+        P256_SSH_KEY_TYPE => {
+            p256::PublicKey::from_sec1_bytes(bits).map_err(|_| invalid)?;
+        }
+        P384_SSH_KEY_TYPE => {
+            p384::PublicKey::from_sec1_bytes(bits).map_err(|_| invalid)?;
+        }
+        P521_SSH_KEY_TYPE => {
+            p521::PublicKey::from_sec1_bytes(bits).map_err(|_| invalid)?;
+        }
+        ED25519_SSH_KEY_TYPE => {
+            let bytes = bits.try_into().map_err(|_| invalid)?;
+            let key = ed25519_dalek::VerifyingKey::from_bytes(bytes).map_err(|_| invalid)?;
+            if key.is_weak() || key.to_edwards().compress().to_bytes() != *bytes {
+                return Err(invalid);
+            }
+        }
+        _ => return Err(SshX509Error::UnsupportedAlgorithm),
+    }
+    Ok((key_type, None))
 }
 
-fn certificate_spki(certificate_der: &[u8]) -> Result<Tlv<'_>, SshX509Error> {
+fn certificate_spki(
+    certificate_der: &[u8],
+    strict_signature: bool,
+) -> Result<Tlv<'_>, SshX509Error> {
     let certificate =
         validated_tlv(certificate_der).map_err(|_| SshX509Error::InvalidCertificate)?;
     if !has_tag(certificate, CLASS_UNIVERSAL, TAG_SEQUENCE, true) {
@@ -528,10 +572,21 @@ fn certificate_spki(certificate_der: &[u8]) -> Result<Tlv<'_>, SshX509Error> {
         return Err(SshX509Error::InvalidCertificate);
     }
 
-    parse_tbs_spki(tbs_certificate.content)
+    if strict_signature {
+        parse_algorithm_identifier(signature_algorithm)
+            .map_err(|()| SshX509Error::InvalidCertificate)?;
+        if !matches!(signature_value.content, [0, _, ..]) {
+            return Err(SshX509Error::InvalidCertificate);
+        }
+    }
+    let expected = strict_signature.then_some(signature_algorithm.encoded);
+    parse_tbs_spki(tbs_certificate.content, expected)
 }
 
-fn parse_tbs_spki(mut fields: &[u8]) -> Result<Tlv<'_>, SshX509Error> {
+fn parse_tbs_spki<'a>(
+    mut fields: &'a [u8],
+    expected_signature_algorithm: Option<&[u8]>,
+) -> Result<Tlv<'a>, SshX509Error> {
     let first = next_tlv(&mut fields).map_err(|()| SshX509Error::InvalidCertificate)?;
     let serial = if has_tag(first, CLASS_CONTEXT, 0, true) {
         parse_version(first)?;
@@ -545,7 +600,10 @@ fn parse_tbs_spki(mut fields: &[u8]) -> Result<Tlv<'_>, SshX509Error> {
 
     let tbs_signature_algorithm =
         next_tlv(&mut fields).map_err(|()| SshX509Error::InvalidCertificate)?;
-    if !has_tag(tbs_signature_algorithm, CLASS_UNIVERSAL, TAG_SEQUENCE, true) {
+    if !has_tag(tbs_signature_algorithm, CLASS_UNIVERSAL, TAG_SEQUENCE, true)
+        || expected_signature_algorithm
+            .is_some_and(|expected| expected != tbs_signature_algorithm.encoded)
+    {
         return Err(SshX509Error::InvalidCertificate);
     }
 
@@ -676,8 +734,12 @@ fn key_type_for_algorithm(
 #[cfg(test)]
 mod tests {
     use super::{
-        ED25519_SSH_KEY_TYPE, from_legacy_authorized_key, from_legacy_ssh_wire,
-        to_legacy_authorized_key, to_legacy_ssh_wire,
+        ED25519_SSH_KEY_TYPE, RSA_COMPAT_KEY_TYPE, RSA_SHA256_KEY_TYPE, Rfc6187Chain, SshX509Error,
+        from_legacy_authorized_key, from_legacy_ssh_wire, to_legacy_authorized_key,
+        to_legacy_ssh_wire,
+    };
+    use crate::der::{
+        RSA_OID, write_bit_string, write_integer_unsigned, write_oid, write_sequence,
     };
     use crate::ssh_wire::Reader;
 
@@ -748,5 +810,55 @@ mod tests {
         let authorized = to_legacy_authorized_key(&certificate).expect("authorized-key conversion");
         let wrong_type = authorized.replacen(ED25519_SSH_KEY_TYPE, "x509v3-ssh-rsa", 1);
         assert!(from_legacy_authorized_key(&wrong_type).is_err());
+    }
+
+    // The transport does not verify the certificate signature. Build only the
+    // structure needed to exercise the counted codec's RSA leaf policy.
+    #[test]
+    fn rsa_auto_selection_never_falls_back_to_sha1() {
+        let cert = |modulus_len, low_byte, exponent: &[u8]| {
+            let mut modulus = vec![0x80; modulus_len];
+            *modulus.last_mut().unwrap() = low_byte;
+            let mut bits = Vec::new();
+            write_sequence(&mut bits, |out| {
+                write_integer_unsigned(out, &modulus);
+                write_integer_unsigned(out, exponent);
+            });
+            let alg = crate::ED25519_ALGORITHM_IDENTIFIER;
+            let mut cert = Vec::new();
+            write_sequence(&mut cert, |out| {
+                write_sequence(out, |out| {
+                    write_integer_unsigned(out, &[1]);
+                    out.extend_from_slice(alg);
+                    out.extend_from_slice(b"\x30\x00\x30\x00\x30\x00");
+                    write_sequence(out, |out| {
+                        write_sequence(out, |out| write_oid(out, RSA_OID));
+                        write_bit_string(out, &bits);
+                    });
+                });
+                out.extend_from_slice(alg);
+                write_bit_string(out, &[0]);
+            });
+            cert
+        };
+        let short = cert(128, 1, &[1, 0, 1]);
+        assert_eq!(
+            Rfc6187Chain::from_certificates(vec![short.clone()]),
+            Err(SshX509Error::AlgorithmMismatch)
+        );
+        assert!(Rfc6187Chain::new(RSA_COMPAT_KEY_TYPE, vec![short], vec![]).is_ok());
+        let modern = cert(256, 1, &[1, 0, 1]);
+        assert_eq!(
+            Rfc6187Chain::from_certificates(vec![modern])
+                .unwrap()
+                .algorithm(),
+            RSA_SHA256_KEY_TYPE
+        );
+        for der in [cert(256, 1, &[1]), cert(256, 1, &[4]), cert(256, 2, &[3])] {
+            assert_eq!(
+                Rfc6187Chain::new(RSA_COMPAT_KEY_TYPE, vec![der], vec![]),
+                Err(SshX509Error::InvalidCertificate)
+            );
+        }
     }
 }

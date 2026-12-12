@@ -78,6 +78,51 @@ fn multi_certificate_wire_preserves_order_and_ocsp() {
 }
 
 #[test]
+fn ocsp_status_requires_response_bytes_only_on_success() {
+    // The codec checks the envelope, not the contents of the response OCTET STRING.
+    let successful = b"\x30\x0e\x0a\x01\x00\xa0\x09\x30\x07\x06\x02\x2a\x03\x04\x01\x00";
+    assert!(Rfc6187Chain::new(ALGORITHM, vec![leaf()], vec![successful.to_vec()]).is_ok());
+    let mut error_with_payload = successful.to_vec();
+    error_with_payload[4] = 6;
+    for invalid in [&b"\x30\x03\x0a\x01\x00"[..], &error_with_payload] {
+        assert_eq!(
+            Rfc6187Chain::new(ALGORITHM, vec![leaf()], vec![invalid.to_vec()]),
+            Err(SshX509Error::InvalidOcspResponse)
+        );
+    }
+}
+
+#[test]
+fn rejects_invalid_leaf_points_and_mismatched_signature_identifiers() {
+    let mut invalid_ec = leaf();
+    let point = invalid_ec
+        .windows(4)
+        .position(|bytes| bytes == b"\x03\x42\x00\x04")
+        .unwrap()
+        + 4;
+    invalid_ec[point..point + 64].fill(0);
+    let mut invalid_ed25519 = issuer();
+    let point = invalid_ed25519
+        .windows(8)
+        .position(|bytes| bytes == b"\x06\x03\x2b\x65\x70\x03\x21\x00")
+        .unwrap()
+        + 8;
+    invalid_ed25519[point..point + 32].fill(0);
+    let mut mismatch = leaf();
+    let identifier = mismatch
+        .windows(5)
+        .rposition(|bytes| bytes == b"\x06\x03\x2b\x65\x70")
+        .unwrap();
+    mismatch[identifier + 4] ^= 1;
+    for der in [invalid_ec, invalid_ed25519, mismatch] {
+        assert_eq!(
+            Rfc6187Chain::from_certificates(vec![der]),
+            Err(SshX509Error::InvalidCertificate)
+        );
+    }
+}
+
+#[test]
 fn rejects_truncation_trailing_bytes_and_unreasonable_counts() {
     let mut wire = single_wire();
     for end in 0..wire.len() {

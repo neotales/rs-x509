@@ -9,6 +9,33 @@ use crate::der::{write_bit_string, write_sequence};
 
 pub(super) const MAX_DOCUMENT_BYTES: usize = 1024 * 1024;
 
+#[cfg(feature = "pki")]
+pub(super) fn check_output_budget(
+    sizes: impl IntoIterator<Item = usize>,
+) -> Result<usize, BuilderError> {
+    sizes.into_iter().try_fold(0_usize, |size, next| {
+        size.checked_add(next)
+            .filter(|&total| total <= MAX_DOCUMENT_BYTES)
+            .ok_or(BuilderError::LimitExceeded)
+    })
+}
+
+#[cfg(feature = "pki")]
+pub(super) fn check_signed_budget(
+    body: &[u8],
+    algorithm: &[u8],
+    max_signature_bytes: usize,
+) -> Result<(), BuilderError> {
+    let signature_size = crate::der::tlv_size(max_signature_bytes + 1); // unused-bits octet
+    let content = check_output_budget([body.len(), algorithm.len(), signature_size])?;
+    check_output_budget([crate::der::tlv_size(content)]).map(|_| ())
+}
+
+pub(super) fn charge_object(remaining: &mut usize) -> Result<(), DerError> {
+    *remaining = remaining.checked_sub(1).ok_or(DerError)?;
+    Ok(())
+}
+
 pub(super) fn document(input: &[u8]) -> Result<DerTlv<'_>, DerError> {
     if input.len() > MAX_DOCUMENT_BYTES {
         return Err(DerError);

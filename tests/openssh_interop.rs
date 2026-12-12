@@ -171,12 +171,14 @@ mod certificates {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
     use neotales_x509::{
         openssh_cert::{
-            OpenSshCertRequest, parse_untrusted_embedded_key,
-            verified_openssh_certificate_to_x509_identity, x509_to_openssh_certificate,
+            CertifiedPublicKey, OpenSshCertError, OpenSshCertRequest, parse_untrusted_embedded_key,
+            sign_openssh_certificate, sign_openssh_certificate_from_unvalidated_x509,
+            verified_openssh_certificate_to_x509_identity,
         },
         ssh_cert::{
-            CRITICAL_OPTION_SOURCE_ADDRESS, CertificateError, CertificateType, VerificationPolicy,
-            parse_certificate, verify_certificate_with_policy,
+            CRITICAL_OPTION_FORCE_COMMAND, CRITICAL_OPTION_SOURCE_ADDRESS, CertificateError,
+            CertificateType, VerificationPolicy, parse_certificate, verify_certificate,
+            verify_certificate_with_policy,
         },
         ssh_keypair::ssh_keypair_to_x509,
     };
@@ -186,6 +188,147 @@ mod certificates {
         STANDARD
             .decode(line.split_ascii_whitespace().nth(1).unwrap())
             .unwrap()
+    }
+
+    fn nested_option(name: &str, value: &str) -> (String, Vec<u8>) {
+        let mut payload = u32::try_from(value.len()).unwrap().to_be_bytes().to_vec();
+        payload.extend_from_slice(value.as_bytes());
+        (name.to_owned(), payload)
+    }
+
+    #[test]
+    fn direct_issuance_and_verification_require_enforcement_of_user_options() {
+        let ca_seed = [42; 32];
+        let ca = ed25519_dalek::SigningKey::from_bytes(&ca_seed).verifying_key();
+        let subject = ed25519_dalek::SigningKey::from_bytes(&[23; 32]).verifying_key();
+        let subject = CertifiedPublicKey::Ed25519(subject.to_bytes());
+        let mut request = OpenSshCertRequest {
+            kind: CertificateType::User,
+            serial: 42,
+            key_id: "direct-signer".into(),
+            principals: vec!["ssh.example".into()],
+            nonce: None,
+            critical_options: vec![],
+            extensions: vec![],
+        };
+        let sign = |request: &OpenSshCertRequest| {
+            sign_openssh_certificate(&ca_seed, &subject, 10, 20, request)
+        };
+        let policy =
+            VerificationPolicy::new(ca.as_bytes(), CertificateType::User, "ssh.example", 10);
+
+        request.critical_options = vec![nested_option(
+            CRITICAL_OPTION_SOURCE_ADDRESS,
+            "192.0.2.0/24",
+        )];
+        let source = sign(&request).unwrap();
+        assert_eq!(
+            verify_certificate(
+                &source,
+                CertificateType::User,
+                "ssh.example",
+                10,
+                &[CRITICAL_OPTION_SOURCE_ADDRESS],
+                ca.as_bytes(),
+            ),
+            Err(CertificateError::MissingClientIp)
+        );
+        assert!(
+            verify_certificate_with_policy(
+                &source,
+                &policy.client_ip("192.0.2.1".parse().unwrap())
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            verify_certificate_with_policy(
+                &source,
+                &policy.client_ip("::ffff:192.0.2.1".parse().unwrap())
+            ),
+            Err(CertificateError::SourceAddressMismatch)
+        );
+        request.critical_options = vec![nested_option(
+            CRITICAL_OPTION_SOURCE_ADDRESS,
+            "192.0.2.1/24",
+        )];
+        assert_eq!(sign(&request), Err(OpenSshCertError::InvalidSsh));
+
+        request.critical_options = vec![nested_option(
+            CRITICAL_OPTION_FORCE_COMMAND,
+            "/usr/bin/true",
+        )];
+        let command = sign(&request).unwrap();
+        assert_eq!(
+            verify_certificate_with_policy(&command, &policy),
+            Err(CertificateError::CriticalOptionNotAllowed)
+        );
+        let enforce = policy.allow_force_command_for_caller_enforcement(true);
+        assert_eq!(
+            verify_certificate_with_policy(&command, &enforce)
+                .unwrap()
+                .force_command(),
+            Some(b"/usr/bin/true".as_slice())
+        );
+
+        request.critical_options = vec![("unknown@example.test".into(), vec![])];
+        let unknown = sign(&request).unwrap();
+        assert_eq!(
+            verify_certificate_with_policy(
+                &unknown,
+                &policy.allowed_critical_options(&["unknown@example.test"])
+            ),
+            Err(CertificateError::CriticalOptionNotAllowed)
+        );
+
+        request.kind = CertificateType::Host;
+        for (name, value) in [
+            (CRITICAL_OPTION_SOURCE_ADDRESS, "192.0.2.0/24"),
+            (CRITICAL_OPTION_FORCE_COMMAND, "/usr/bin/true"),
+        ] {
+            request.critical_options = vec![nested_option(name, value)];
+            assert_eq!(sign(&request), Err(OpenSshCertError::InvalidSsh));
+        }
+    }
+
+    #[test]
+    fn ca_pinned_host_verification_rejects_user_only_options() {
+        let scratch = Scratch::new();
+        scratch.generate("ca", "ed25519", "256", "");
+        scratch.generate("host", "ed25519", "256", "");
+        let ca = wire(&scratch.read_public("ca.pub"));
+        for option in [
+            "critical:source-address=192.0.2.0/24",
+            "critical:force-command=/usr/bin/true",
+        ] {
+            scratch.ssh_keygen(&[
+                "-q",
+                "-h",
+                "-s",
+                "ca",
+                "-I",
+                "role-test",
+                "-n",
+                "ssh.example",
+                "-O",
+                option,
+                "host.pub",
+            ]);
+            let blob = wire(&scratch.read_public("host-cert.pub"));
+            let parsed = parse_certificate(&blob).unwrap();
+            assert_eq!(parsed.critical_options().len(), 1);
+            let policy = VerificationPolicy::new(
+                &ca,
+                CertificateType::Host,
+                "ssh.example",
+                parsed.valid_after(),
+            )
+            .allow_force_command_for_caller_enforcement(true)
+            .client_ip("192.0.2.1".parse().unwrap());
+            assert_eq!(
+                verify_certificate_with_policy(&blob, &policy),
+                Err(CertificateError::InvalidCriticalOption)
+            );
+        }
     }
 
     #[test]
@@ -215,23 +358,19 @@ mod certificates {
                     "-V",
                     "20260101000000Z:20310101000000Z",
                 ];
-                let allowed: &[&str] = if role == CertificateType::User {
+                if role == CertificateType::User {
                     args.extend(["-O", "source-address=192.0.2.0/24,2001:db8::/32"]);
-                    &[CRITICAL_OPTION_SOURCE_ADDRESS]
                 } else {
                     args.push("-h");
-                    &[]
-                };
+                }
                 args.push(&public);
                 scratch.ssh_keygen(&args);
                 let blob = wire(&scratch.read_public(&format!("{subject}-cert.pub")));
                 let certificate = parse_certificate(&blob).unwrap();
                 let start = certificate.valid_after();
                 let policy = VerificationPolicy::new(&ca_blob, role, "ssh.example", start);
-                let verify_policy = policy.allowed_critical_options(allowed);
                 let verify = |policy| verify_certificate_with_policy(&blob, &policy);
-                let verified =
-                    verify(verify_policy.client_ip("192.0.2.22".parse().unwrap())).unwrap();
+                let verified = verify(policy.client_ip("192.0.2.22".parse().unwrap())).unwrap();
                 assert_eq!(verified.subject_public_key_blob(), subject_blob);
                 assert_eq!(verified.signature_key_blob(), ca_blob);
 
@@ -256,7 +395,7 @@ mod certificates {
                 assert_eq!(
                     verify(
                         VerificationPolicy::new(&ca_blob, role, "other", start)
-                            .allowed_critical_options(allowed)
+                            .client_ip("192.0.2.22".parse().unwrap())
                     )
                     .unwrap_err(),
                     CertificateError::PrincipalMismatch
@@ -269,7 +408,7 @@ mod certificates {
                             "ssh.example",
                             certificate.valid_before()
                         )
-                        .allowed_critical_options(allowed)
+                        .client_ip("192.0.2.22".parse().unwrap())
                     )
                     .unwrap_err(),
                     CertificateError::Expired
@@ -277,14 +416,12 @@ mod certificates {
                 if role == CertificateType::User {
                     assert_eq!(
                         verify(policy).unwrap_err(),
-                        CertificateError::CriticalOptionNotAllowed
+                        CertificateError::MissingClientIp
                     );
-                    assert!(
-                        verify(verify_policy.client_ip("2001:db8::cafe".parse().unwrap())).is_ok()
-                    );
+                    assert!(verify(policy.client_ip("2001:db8::cafe".parse().unwrap())).is_ok());
                     for ip in ["192.0.3.25", "2001:db9::1"] {
                         assert_eq!(
-                            verify(verify_policy.client_ip(ip.parse().unwrap())).unwrap_err(),
+                            verify(policy.client_ip(ip.parse().unwrap())).unwrap_err(),
                             CertificateError::SourceAddressMismatch
                         );
                     }
@@ -347,7 +484,8 @@ mod certificates {
                 critical_options: vec![],
                 extensions: vec![],
             };
-            let sign = || x509_to_openssh_certificate(der, &request, &ca_seed).unwrap();
+            let sign =
+                || sign_openssh_certificate_from_unvalidated_x509(der, &request, &ca_seed).unwrap();
             let blob = sign();
             let first = parse_untrusted_embedded_key(&blob).unwrap();
             let second = parse_untrusted_embedded_key(&sign()).unwrap();

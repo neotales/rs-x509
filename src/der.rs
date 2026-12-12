@@ -29,13 +29,11 @@ mod inspection_oids {
     pub(crate) const AKI_OID: &[u8] = b"\x55\x1d\x23";
     pub(crate) const AIA_OID: &[u8] = b"\x2b\x06\x01\x05\x05\x07\x01\x01";
     pub(crate) const CRL_DISTRIBUTION_POINTS_OID: &[u8] = b"\x55\x1d\x1f";
+    pub(crate) const CERTIFICATE_POLICIES_OID: &[u8] = b"\x55\x1d\x20";
     pub(crate) const EXTENSION_REQUEST_OID: &[u8] = b"\x2a\x86\x48\x86\xf7\x0d\x01\x09\x0e";
 }
 #[cfg(feature = "inspect")]
 pub(crate) use inspection_oids::*;
-
-#[cfg(feature = "pki")]
-pub(crate) const CERTIFICATE_POLICIES_OID: &[u8] = b"\x55\x1d\x20";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct DerError;
@@ -310,6 +308,13 @@ fn length_bytes(len: usize) -> ([u8; 1 + size_of::<usize>()], usize) {
     let start = len.leading_zeros() as usize / 8;
     bytes[start] = 0x80 | u8::try_from(end - start).expect("usize byte count fits");
     (bytes, start)
+}
+
+/// Returns the encoded size for a single-octet tag and a bounded payload.
+#[cfg(feature = "pki")]
+pub(crate) fn tlv_size(content_len: usize) -> usize {
+    let (length, first) = length_bytes(content_len);
+    1 + length.len() - first + content_len
 }
 
 #[cfg(any(test, feature = "inspect"))]

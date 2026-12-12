@@ -3,9 +3,10 @@ use super::{
     PrivateKey, PublicKey, RequestBuilder, SignatureScheme, Validity, wire,
 };
 use crate::der::{
-    BASIC_CONSTRAINTS_OID, ED25519_OID, EXTENSION_REQUEST_OID, KEY_USAGE_OID, RSA_OID, SHA384_OID,
+    AIA_OID, BASIC_CONSTRAINTS_OID, CERTIFICATE_POLICIES_OID, CRL_DISTRIBUTION_POINTS_OID,
+    ED25519_OID, EKU_OID, EXTENSION_REQUEST_OID, KEY_USAGE_OID, RSA_OID, SAN_OID, SHA384_OID,
     SKI_OID, encode_x509_time, write_bit_string, write_constructed, write_integer_unsigned,
-    write_octet_string, write_oid, write_sequence, write_tlv,
+    write_octet_string, write_octet_string_with, write_oid, write_sequence, write_tlv,
 };
 use time::{OffsetDateTime, macros::datetime};
 
@@ -182,17 +183,136 @@ fn test_request(key: &PrivateKey, version: u8, attrs: &[&[u8]]) -> Vec<u8> {
     wire::signed_sequence(&info, &SignatureScheme::Ed25519.algorithm_der(), &sig)
 }
 
+// Construct foreign DER independently of the capped builders to exercise the inspectors.
 #[test]
-fn parses_challenge_password_without_debug_disclosure_and_checks_csr_ambiguity() {
+fn certificate_and_csr_reject_excessive_extension_objects() {
+    let key = PrivateKey::generate_ed25519().unwrap();
+    let alg = SignatureScheme::Ed25519.algorithm_der();
+    let check = |exts: &[Vec<u8>], accepted: bool| {
+        let refs: Vec<_> = exts.iter().map(Vec::as_slice).collect();
+        let cert = test_cert(&key, Some(2), &cert_extensions(&refs), &alg);
+        let attr = attr(EXTENSION_REQUEST_OID, |out| {
+            write_sequence(out, |out| {
+                for ext in exts {
+                    out.extend_from_slice(ext);
+                }
+            });
+        });
+        let csr = test_request(&key, 0, &[&attr]);
+        assert_eq!(Certificate::from_der(&cert).is_ok(), accepted);
+        assert_eq!(CertificateRequest::from_der(&csr).is_ok(), accepted);
+    };
+    for (count, accepted) in [(128, true), (129, false)] {
+        let extensions: Vec<_> = (0..count)
+            .map(|n| extension(&[0x2a, 3, n / 2, n % 2], false, NULL))
+            .collect();
+        check(&extensions, accepted);
+    }
+    for (oid, limit) in [
+        (SAN_OID, 256_u16),
+        (EKU_OID, 64),
+        (CERTIFICATE_POLICIES_OID, 64),
+        (AIA_OID, 64),
+        (CRL_DISTRIBUTION_POINTS_OID, 64),
+    ] {
+        for (count, accepted) in [(limit, true), (limit + 1, false)] {
+            let value = object(|out| {
+                for n in 0..count {
+                    let n = n.to_le_bytes()[0];
+                    match oid {
+                        SAN_OID => write_tlv(out, 0x82, b"host.example"),
+                        EKU_OID => write_oid(out, &[0x2a, 3, n]),
+                        CERTIFICATE_POLICIES_OID => {
+                            write_sequence(out, |out| write_oid(out, &[0x2a, 3, n]));
+                        }
+                        AIA_OID => write_sequence(out, |out| {
+                            write_oid(out, &[0x2a, 3, n]);
+                            write_tlv(out, 0x86, b"https://host.example/issuer");
+                        }),
+                        _ => write_sequence(out, |out| {
+                            write_constructed(out, 0xa0, |out| {
+                                write_constructed(out, 0xa0, |out| {
+                                    write_tlv(out, 0x86, b"https://host.example/crl");
+                                });
+                            });
+                        }),
+                    }
+                }
+            });
+            check(&[extension(oid, false, &value)], accepted);
+        }
+    }
+}
+
+#[test]
+fn foreign_name_budgets_count_rdns_and_attributes() {
+    let attribute = object(|out| {
+        write_oid(out, &[0x55, 4, 3]);
+        write_tlv(out, 12, b"Name");
+    });
+    for (rdns, attrs_per_rdn, accepted) in
+        [(64, 1, true), (65, 1, false), (2, 32, true), (2, 33, false)]
+    {
+        let name = object(|out| {
+            for _ in 0..rdns {
+                write_constructed(out, 0x31, |out| {
+                    for _ in 0..attrs_per_rdn {
+                        out.extend_from_slice(&attribute);
+                    }
+                });
+            }
+        });
+        assert_eq!(DistinguishedName::decode(&name).is_ok(), accepted);
+    }
+}
+
+#[test]
+fn ed25519_pkcs8_accepts_v1_and_matching_v2_public_key() {
+    use zeroize::Zeroizing;
+
+    let seed = Zeroizing::new([42; 32]); // test-only seed
+    let public = ed25519_dalek::SigningKey::from_bytes(&seed).verifying_key();
+    let mut v1 = Zeroizing::new(Vec::with_capacity(48));
+    write_sequence(&mut v1, |out| {
+        write_integer_unsigned(out, &[0]);
+        out.extend_from_slice(crate::ED25519_ALGORITHM_IDENTIFIER);
+        write_octet_string_with(out, |out| write_octet_string(out, seed.as_slice()));
+    });
+    let key = PrivateKey::from_pkcs8_der(&v1).unwrap();
+    assert_eq!(&key.public_key().as_spki_der()[12..], public.as_bytes());
+    let mut v2 = key.to_pkcs8_der().unwrap();
+    assert!(
+        key.public_key()
+            .same_key(&PrivateKey::from_pkcs8_der(&v2).unwrap().public_key())
+    );
+    *v2.last_mut().unwrap() ^= 1; // corrupt only the public key
+    assert_eq!(
+        PrivateKey::from_pkcs8_der(&v2).unwrap_err(),
+        BuilderError::InvalidKey
+    );
+    v1[4] = 1; // v2 without an embedded public key
+    assert_eq!(
+        PrivateKey::from_pkcs8_der(&v1).unwrap_err(),
+        BuilderError::InvalidKey
+    );
+}
+
+#[test]
+fn rejects_challenge_password_and_ambiguous_csr_fields() {
     let key = PrivateKey::generate_ed25519().unwrap();
     let challenge = attr(b"\x2a\x86\x48\x86\xf7\x0d\x01\x09\x07", |out| {
         write_tlv(out, 12, b"test-only attribute value");
     });
-    let request = CertificateRequest::from_der(&test_request(&key, 0, &[&challenge])).unwrap();
-    assert!(request.has_challenge_password());
-    assert!(!format!("{request:?}").contains("test-only attribute value"));
-    let verified = request.verify_signature().unwrap();
-    assert!(!format!("{verified:?}").contains("test-only attribute value"));
+    let der = test_request(&key, 0, &[&challenge]);
+    assert_eq!(
+        CertificateRequest::from_der(&der),
+        Err(BuilderError::UnsupportedAttribute)
+    );
+    #[cfg(feature = "pem")]
+    assert_eq!(
+        CertificateRequest::from_pem(&crate::pem::encode("CERTIFICATE REQUEST", &der).unwrap()),
+        Err(BuilderError::UnsupportedAttribute)
+    );
 
     let ext = extension(&[0x2a, 3, 19], false, NULL);
     let ext_attr = attr(EXTENSION_REQUEST_OID, |out| {
@@ -204,7 +324,8 @@ fn parses_challenge_password_without_debug_disclosure_and_checks_csr_ambiguity()
             out.extend_from_slice(&ext);
         });
     });
-    let mut unsorted = [ext_attr.as_slice(), challenge.as_slice()];
+    let other_attr = attr(&[0x2a, 3, 19], |out| write_tlv(out, 12, b"value"));
+    let mut unsorted = [ext_attr.as_slice(), other_attr.as_slice()];
     unsorted.sort_unstable_by(|a, b| b.cmp(a));
     for (version, attrs) in [
         (1, vec![]),

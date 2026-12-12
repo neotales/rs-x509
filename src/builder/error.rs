@@ -49,6 +49,12 @@ pub enum BuilderError {
     InvalidCertificate,
     /// The certificate request is malformed or has ambiguous fields.
     InvalidRequest,
+    /// The request contains a PKCS#9 `challengePassword`, which is not accepted.
+    UnsupportedAttribute,
+    /// A certificate or request exceeds an object count or byte budget.
+    LimitExceeded,
+    /// The time-stamping EKU was combined with another purpose.
+    InvalidExtendedKeyUsage,
     /// An object identifier is not canonical dotted decimal.
     InvalidOid,
     /// An extra extension targets a builder-managed OID.
@@ -114,6 +120,9 @@ impl fmt::Display for BuilderError {
             Self::InvalidSignature => "signature verification failed",
             Self::InvalidCertificate => "invalid X.509 certificate",
             Self::InvalidRequest => "invalid PKCS#10 certificate request",
+            Self::UnsupportedAttribute => "PKCS#10 challengePassword is not supported",
+            Self::LimitExceeded => "X.509 object count or document size limit exceeded",
+            Self::InvalidExtendedKeyUsage => "timeStamping must be the sole Extended Key Usage",
             Self::InvalidOid => "invalid or noncanonical object identifier",
             Self::ReservedExtensionOid => "extension OID is managed by the builder",
             Self::InvalidExtension => "extension value must contain one structural DER value",

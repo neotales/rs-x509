@@ -56,7 +56,7 @@ impl Certificate {
     ///
     /// # Errors
     /// Rejects malformed DER, unsupported structure, inconsistent signature
-    /// identifiers, and duplicate extension OIDs.
+    /// identifiers, duplicate extension OIDs, and input over the size or count limits.
     pub fn from_der(der: &[u8]) -> Result<Self, BuilderError> {
         let index = CertificateIndex::parse(der).map_err(|_| BuilderError::InvalidCertificate)?;
         Ok(Self {
@@ -378,7 +378,7 @@ impl CertificateChain {
 
     /// Returns all certificates following the leaf. No role checks are performed.
     #[must_use]
-    pub fn intermediates(&self) -> &[Certificate] {
+    pub fn after_leaf(&self) -> &[Certificate] {
         &self.0[1..]
     }
 
@@ -647,7 +647,7 @@ impl CertificateBuilder {
     #[must_use]
     pub fn tls_server(
         subject: DistinguishedName,
-        sans: Vec<SubjectAltName>,
+        sans: impl Into<Vec<SubjectAltName>>,
         validity: Validity,
     ) -> Self {
         let mut builder =
@@ -670,15 +670,17 @@ impl CertificateBuilder {
 
     /// Creates a signing-only email profile. It requires an email SAN.
     #[must_use]
-    pub fn email(
-        subject: DistinguishedName,
-        email_san: SubjectAltName,
-        validity: Validity,
-    ) -> Self {
+    pub fn email(subject: DistinguishedName, email: impl Into<String>, validity: Validity) -> Self {
         let mut builder = Self::signing_leaf(subject, validity, ExtendedKeyUsage::EmailProtection)
-            .add_san(email_san);
+            .add_san(SubjectAltName::Email(email.into()));
         builder.required_san = RequiredSan::Email;
         builder
+    }
+
+    /// Creates a signing-only time-stamping profile with a sole, critical EKU.
+    #[must_use]
+    pub fn timestamping(subject: DistinguishedName, validity: Validity) -> Self {
+        Self::signing_leaf(subject, validity, ExtendedKeyUsage::TimeStamping)
     }
 
     fn signing_leaf(
@@ -692,6 +694,7 @@ impl CertificateBuilder {
     }
 
     /// Selects a caller-managed serial instead of sampling a random one at issuance.
+    /// Reusing an explicit serial with the same issuer repeats it; ensure uniqueness.
     #[must_use]
     pub fn serial(mut self, serial: SerialNumber) -> Self {
         self.serial = Some(serial);
@@ -733,6 +736,7 @@ impl CertificateBuilder {
     }
 
     /// Replaces Extended Key Usage; an empty list omits the extension.
+    /// Time-stamping must be the sole purpose and is encoded as critical.
     #[must_use]
     pub fn extended_key_usage(mut self, purposes: impl Into<Vec<ExtendedKeyUsage>>) -> Self {
         self.extensions.eku = purposes.into();
@@ -788,6 +792,7 @@ impl CertificateBuilder {
     ) -> Self {
         self.crl = uris
             .into_iter()
+            .take(extensions::MAX_CRL_DP_ENTRIES + 1)
             .map(|uri| uri.as_ref().to_owned())
             .collect();
         self
@@ -805,6 +810,7 @@ impl CertificateBuilder {
     pub fn certificate_policies(mut self, oids: impl IntoIterator<Item = impl AsRef<str>>) -> Self {
         self.policies = oids
             .into_iter()
+            .take(extensions::MAX_POLICY_OIDS + 1)
             .map(|oid| oid.as_ref().to_owned())
             .collect();
         self
@@ -847,6 +853,7 @@ impl CertificateBuilder {
         issuer: Option<(&[u8], &[u8])>,
     ) -> Result<Certificate, BuilderError> {
         self.validate_profile(public_key, issuer.is_some())?;
+        self.check_inputs_budget(public_key, issuer)?;
         let subject = self.subject.encode()?;
         let (issuer_name, aki) =
             issuer.map_or((subject.as_slice(), None), |(name, ski)| (name, Some(ski)));
@@ -880,8 +887,47 @@ impl CertificateBuilder {
             out.extend_from_slice(public_key.as_spki_der());
             write_constructed(out, 0xa3, |out| write_tlv(out, 0x30, &extensions));
         });
+        wire::check_signed_budget(&tbs, &algorithm, signer.max_signature_len())?;
         let signature = signer.sign(scheme, &tbs)?;
         Certificate::from_owned_der(wire::signed_sequence(&tbs, &algorithm, &signature))
+    }
+
+    fn check_inputs_budget(
+        &self,
+        public_key: &PublicKey,
+        issuer: Option<(&[u8], &[u8])>,
+    ) -> Result<(), BuilderError> {
+        if self.aia.len() > extensions::MAX_AIA_ENTRIES
+            || self.policies.len() > extensions::MAX_POLICY_OIDS
+            || self.crl.len() > extensions::MAX_CRL_DP_ENTRIES
+        {
+            return Err(BuilderError::LimitExceeded);
+        }
+        let subject_size = self.subject.payload_len()?;
+        let (issuer_size, aki_size) =
+            issuer.map_or((subject_size, 0), |(name, ski)| (name.len(), ski.len()));
+        let other_extensions = 2 // Basic Constraints and SKI
+            + usize::from(issuer.is_some())
+            + usize::from(!self.aia.is_empty())
+            + usize::from(!self.policies.is_empty())
+            + usize::from(!self.crl.is_empty());
+        wire::check_output_budget(
+            [
+                subject_size,
+                issuer_size,
+                aki_size,
+                public_key.as_spki_der().len(),
+                self.extensions.payload_len(other_extensions)?,
+            ]
+            .into_iter()
+            .chain(
+                self.aia
+                    .iter()
+                    .flat_map(|entry| [entry.method_oid.len(), entry.location_uri.len()]),
+            )
+            .chain(self.policies.iter().chain(&self.crl).map(String::len)),
+        )?;
+        Ok(())
     }
 
     fn validate_profile(

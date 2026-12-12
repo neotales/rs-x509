@@ -67,6 +67,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         intermediate.certificate().clone(),
         root.certificate().clone(),
     ])?;
+    println!("Certificates after the leaf: {}", chain.after_leaf().len());
     println!("{}", chain.to_pem()?);
     Ok(())
 }

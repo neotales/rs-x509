@@ -8,14 +8,14 @@ use std::{
 use super::{BuilderError, KeyAlgorithm};
 use super::{name, wire};
 use crate::der::{
-    AIA_OID, AKI_OID, BASIC_CONSTRAINTS_OID, CRL_DISTRIBUTION_POINTS_OID, DerError, DerTlv,
-    EKU_OID, KEY_USAGE_OID, SAN_OID, SKI_OID, has_tag, validate_der,
+    AIA_OID, AKI_OID, BASIC_CONSTRAINTS_OID, CERTIFICATE_POLICIES_OID, CRL_DISTRIBUTION_POINTS_OID,
+    DerError, DerTlv, EKU_OID, KEY_USAGE_OID, SAN_OID, SKI_OID, has_tag, validate_der,
 };
 #[cfg(feature = "pki")]
 use crate::der::{
-    CERTIFICATE_POLICIES_OID, Oid, write_bit_string_with_unused, write_constructed,
-    write_integer_unsigned, write_octet_string, write_octet_string_with, write_oid, write_sequence,
-    write_tlv, write_utf8_string,
+    Oid, write_bit_string_with_unused, write_constructed, write_integer_unsigned,
+    write_octet_string, write_octet_string_with, write_oid, write_sequence, write_tlv,
+    write_utf8_string,
 };
 use crate::oids;
 #[cfg(feature = "pki")]
@@ -26,6 +26,12 @@ pub(super) const OCSP: &str = "1.3.6.1.5.5.7.48.1";
 #[cfg(feature = "pki")]
 pub(super) const CA_ISSUERS: &str = "1.3.6.1.5.5.7.48.2";
 const UPN: &[u8] = b"\x2b\x06\x01\x04\x01\x82\x37\x14\x02\x03";
+const MAX_EXTENSIONS: usize = 128;
+const MAX_SANS: usize = 256;
+const MAX_EKUS: usize = 64;
+pub(super) const MAX_POLICY_OIDS: usize = 64;
+pub(super) const MAX_AIA_ENTRIES: usize = 64;
+pub(super) const MAX_CRL_DP_ENTRIES: usize = 64;
 
 /// RFC 5280 Basic Constraints and their extension criticality.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -83,12 +89,17 @@ impl KeyUsage {
     #[cfg(feature = "pki")]
     pub(super) fn validate_for(self, algorithm: KeyAlgorithm) -> Result<(), BuilderError> {
         let encipher_decipher = Self::ENCIPHER_ONLY | Self::DECIPHER_ONLY;
-        let key_agreement_only = encipher_decipher | Self::KEY_AGREEMENT;
+        let agreement = encipher_decipher | Self::KEY_AGREEMENT;
+        let encipherment = Self::KEY_ENCIPHERMENT | Self::DATA_ENCIPHERMENT;
+        let forbidden = match algorithm {
+            KeyAlgorithm::Ed25519 => agreement | encipherment,
+            KeyAlgorithm::Rsa { .. } => agreement,
+            KeyAlgorithm::EcdsaP256 | KeyAlgorithm::EcdsaP384 | KeyAlgorithm::EcdsaP521 => {
+                encipherment
+            }
+        };
         if (!(self & encipher_decipher).is_empty() && !self.contains(Self::KEY_AGREEMENT))
-            || (algorithm == KeyAlgorithm::Ed25519
-                && !(self
-                    & (key_agreement_only | Self::KEY_ENCIPHERMENT | Self::DATA_ENCIPHERMENT))
-                    .is_empty())
+            || !(self & forbidden).is_empty()
         {
             return Err(BuilderError::InvalidKeyUsage);
         }
@@ -165,13 +176,13 @@ impl ExtendedKeyUsage {
 pub enum SubjectAltName {
     /// DNS name, optionally with a single leftmost wildcard.
     Dns(String),
-    /// ASCII email address.
+    /// ASCII mailbox with a dot-atom local part and DNS domain.
     Email(String),
     /// IPv4 or IPv6 address.
     Ip(IpAddr),
-    /// Absolute URI.
+    /// Absolute ASCII URI. If it has an authority, the host must be DNS or IP.
     Uri(String),
-    /// Microsoft User Principal Name (`otherName`).
+    /// Microsoft User Principal Name (`otherName`): `local@dns-realm`, without whitespace.
     UserPrincipalName(String),
 }
 
@@ -180,7 +191,8 @@ pub enum SubjectAltName {
 pub struct AccessDescription {
     /// Dotted-decimal access method OID.
     pub method_oid: String,
-    /// URI identifying the access location.
+    /// URI identifying the access location. Builders require HTTP, HTTPS, or
+    /// LDAP with a DNS or IP host; syntax checks do not authorize retrieval.
     pub location_uri: String,
 }
 
@@ -212,15 +224,56 @@ impl RequestedExtensions {
         critical: bool,
         value: Vec<u8>,
     ) -> Result<(), BuilderError> {
+        wire::check_output_budget([oid.len(), value.len()])?;
         let oid = wire::oid(oid)?;
         if reserved(oid.as_bytes()) {
             return Err(BuilderError::ReservedExtensionOid);
         }
-        if value.len() > wire::MAX_DOCUMENT_BYTES || validate_der(&value).is_err() {
+        if self.extra.len() == MAX_EXTENSIONS && !self.extra.contains_key(&oid) {
+            return Err(BuilderError::LimitExceeded);
+        }
+        wire::check_output_budget(
+            [oid.as_bytes().len(), value.len()].into_iter().chain(
+                self.extra
+                    .iter()
+                    .filter(|(existing, _)| **existing != oid)
+                    .flat_map(|(oid, (_, value))| [oid.as_bytes().len(), value.len()]),
+            ),
+        )?;
+        if validate_der(&value).is_err() {
             return Err(BuilderError::InvalidExtension);
         }
         self.extra.insert(oid, (critical, value));
         Ok(())
+    }
+
+    pub(super) fn payload_len(&self, other_extensions: usize) -> Result<usize, BuilderError> {
+        let count = other_extensions
+            + self.extra.len()
+            + usize::from(!self.san.is_empty())
+            + usize::from(!self.usage.is_empty())
+            + usize::from(!self.eku.is_empty());
+        if count > MAX_EXTENSIONS || self.san.len() > MAX_SANS || self.eku.len() > MAX_EKUS {
+            return Err(BuilderError::LimitExceeded);
+        }
+        wire::check_output_budget(
+            self.san
+                .iter()
+                .map(|san| match san {
+                    SubjectAltName::Dns(text)
+                    | SubjectAltName::Email(text)
+                    | SubjectAltName::Uri(text)
+                    | SubjectAltName::UserPrincipalName(text) => text.len(),
+                    SubjectAltName::Ip(IpAddr::V4(_)) => 4,
+                    SubjectAltName::Ip(IpAddr::V6(_)) => 16,
+                })
+                .chain(self.eku.iter().map(|eku| eku.as_oid().len()))
+                .chain(
+                    self.extra
+                        .iter()
+                        .flat_map(|(oid, (_, value))| [oid.as_bytes().len(), value.len()]),
+                ),
+        )
     }
 
     pub(super) fn write_standard(
@@ -243,8 +296,15 @@ impl RequestedExtensions {
             write_extension(out, KEY_USAGE_OID, true, &bits);
         }
         if !self.eku.is_empty() {
+            let timestamping = self
+                .eku
+                .iter()
+                .any(|eku| eku.as_oid() == oids::TIME_STAMPING);
+            if timestamping && self.eku.len() != 1 {
+                return Err(BuilderError::InvalidExtendedKeyUsage);
+            }
             let purposes = distinct_oids(self.eku.iter().map(ExtendedKeyUsage::as_oid))?;
-            write_sequence_extension(out, EKU_OID, false, |out| {
+            write_sequence_extension(out, EKU_OID, timestamping, |out| {
                 for oid in purposes {
                     write_oid(out, oid.as_bytes());
                 }
@@ -350,7 +410,7 @@ pub(super) fn write_aia(
         let mut content = Vec::new();
         for entry in entries {
             let oid = wire::oid(&entry.method_oid)?;
-            if !valid_uri(&entry.location_uri) {
+            if !valid_retrieval_uri(&entry.location_uri) {
                 return Err(BuilderError::InvalidAuthorityInfoAccess);
             }
             write_sequence(&mut content, |out| {
@@ -379,7 +439,7 @@ pub(super) fn write_policies(out: &mut Vec<u8>, policies: &[String]) -> Result<(
 #[cfg(feature = "pki")]
 pub(super) fn write_crl_points(out: &mut Vec<u8>, uris: &[String]) -> Result<(), BuilderError> {
     if !uris.is_empty() {
-        if uris.iter().any(|uri| !valid_uri(uri)) {
+        if uris.iter().any(|uri| !valid_retrieval_uri(uri)) {
             return Err(BuilderError::InvalidCrlDistributionPoint);
         }
         write_sequence_extension(out, CRL_DISTRIBUTION_POINTS_OID, false, |out| {
@@ -417,9 +477,7 @@ fn write_san(out: &mut Vec<u8>, san: &SubjectAltName) -> Result<(), BuilderError
         SubjectAltName::Uri(uri) if valid_uri(uri) => write_tlv(out, 0x86, uri.as_bytes()),
         SubjectAltName::Ip(IpAddr::V4(ip)) => write_tlv(out, 0x87, &ip.octets()),
         SubjectAltName::Ip(IpAddr::V6(ip)) => write_tlv(out, 0x87, &ip.octets()),
-        SubjectAltName::UserPrincipalName(upn)
-            if upn.contains('@') && !upn.chars().any(char::is_control) =>
-        {
+        SubjectAltName::UserPrincipalName(upn) if valid_upn(upn) => {
             write_constructed(out, 0xa0, |out| {
                 write_oid(out, UPN);
                 write_constructed(out, 0xa0, |out| write_utf8_string(out, upn));
@@ -456,17 +514,39 @@ fn valid_dns(name: &str, wildcards: bool) -> bool {
 #[cfg(feature = "pki")]
 fn valid_email(mail: &str) -> bool {
     mail.split_once('@').is_some_and(|(local, domain)| {
+        local.split('.').all(|atom| {
+            !atom.is_empty()
+                && atom
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-/=?^_`{|}~".contains(&b))
+        }) && valid_dns(domain, false)
+    })
+}
+
+#[cfg(feature = "pki")]
+fn valid_upn(upn: &str) -> bool {
+    upn.split_once('@').is_some_and(|(local, realm)| {
         !local.is_empty()
-            && local
-                .bytes()
-                .all(|byte| byte.is_ascii_graphic() && byte != b'@')
-            && valid_dns(domain, false)
+            && !local
+                .chars()
+                .any(|ch| ch.is_control() || ch.is_whitespace())
+            && valid_dns(realm, false)
+    })
+}
+
+#[cfg(feature = "pki")]
+fn valid_retrieval_uri(uri: &str) -> bool {
+    uri.split_once("://").is_some_and(|(scheme, _)| {
+        ["http", "https", "ldap"]
+            .iter()
+            .any(|allowed| scheme.eq_ignore_ascii_case(allowed))
+            && valid_uri(uri)
     })
 }
 
 #[cfg(feature = "pki")]
 fn valid_uri(uri: &str) -> bool {
-    let Some((scheme, hier_part)) = uri.split_once("://") else {
+    let Some((scheme, part)) = uri.split_once(':') else {
         return false;
     };
     let mut scheme = scheme.bytes();
@@ -475,12 +555,22 @@ fn valid_uri(uri: &str) -> bool {
     {
         return false;
     }
-    let (authority, rest) =
-        hier_part.split_at(hier_part.find(['/', '?', '#']).unwrap_or(hier_part.len()));
+    let rest = if let Some(hier_part) = part.strip_prefix("//") {
+        let (authority, rest) =
+            hier_part.split_at(hier_part.find(['/', '?', '#']).unwrap_or(hier_part.len()));
+        if !valid_authority(authority) {
+            return false;
+        }
+        rest
+    } else {
+        if part.is_empty() || part.starts_with('#') {
+            return false;
+        }
+        part
+    };
     let (path_query, fragment) = rest.split_once('#').unwrap_or((rest, ""));
     let (path, query) = path_query.split_once('?').unwrap_or((path_query, ""));
-    valid_authority(authority)
-        && valid_uri_chars(path, b":@/")
+    valid_uri_chars(path, b":@/")
         && valid_uri_chars(query, b":@/?")
         && valid_uri_chars(fragment, b":@/?")
 }
@@ -499,29 +589,22 @@ fn valid_authority(authority: &str) -> bool {
         let Some((host, suffix)) = literal.split_once(']') else {
             return false;
         };
-        (host.parse::<Ipv6Addr>().is_ok() || valid_ipv_future(host))
+        host.parse::<Ipv6Addr>().is_ok()
             && (suffix.is_empty() || suffix.strip_prefix(':').is_some_and(valid_port))
     } else {
         let (host, port) = host_port.split_once(':').unwrap_or((host_port, ""));
-        !host.is_empty() && valid_uri_chars(host, b"") && valid_port(port)
+        let dns_host = host.strip_suffix('.').unwrap_or(host);
+        let looks_numeric = dns_host
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || byte == b'.');
+        (host.parse::<Ipv4Addr>().is_ok() || (!looks_numeric && valid_dns(dns_host, false)))
+            && valid_port(port)
     }
 }
 
 #[cfg(feature = "pki")]
 fn valid_port(port: &str) -> bool {
     port.bytes().all(|b| b.is_ascii_digit())
-}
-
-#[cfg(feature = "pki")]
-fn valid_ipv_future(host: &str) -> bool {
-    host.strip_prefix(['v', 'V'])
-        .and_then(|s| s.split_once('.'))
-        .is_some_and(|(version, address)| {
-            !version.is_empty()
-                && version.bytes().all(|b| b.is_ascii_hexdigit())
-                && !address.is_empty()
-                && address.bytes().all(|b| uri_char(b) || b == b':')
-        })
 }
 
 #[cfg(feature = "pki")]
@@ -566,6 +649,9 @@ impl ExtensionIndex {
         let mut seen = BTreeSet::new();
         let mut index = Vec::new();
         while !input.is_empty() {
+            if index.len() == MAX_EXTENSIONS {
+                return Err(DerError);
+            }
             let mut fields = wire::seq(&mut input)?.content;
             let oid = wire::take(&mut fields, 0, 6, false)?.content;
             if !seen.insert(oid) {
@@ -695,6 +781,7 @@ fn validate_known(oid: &[u8], value: &[u8], critical: bool) -> Result<(), DerErr
         AKI_OID => parse_aki(value).map(|_| ()),
         AIA_OID => parse_aia(value, |_, _| {}),
         CRL_DISTRIBUTION_POINTS_OID => parse_crl_points(value, |_| {}),
+        CERTIFICATE_POLICIES_OID => validate_policies(value),
         _ => Ok(()),
     }
 }
@@ -742,6 +829,9 @@ fn parse_eku(value: &[u8], mut record: impl FnMut(String)) -> Result<(), DerErro
     let mut fields = nonempty(wire::unwrapped(value, 16, true)?)?;
     let mut seen = BTreeSet::new();
     while !fields.is_empty() {
+        if seen.len() == MAX_EKUS {
+            return Err(DerError);
+        }
         let oid = wire::take(&mut fields, 0, 6, false)?.content;
         if !seen.insert(oid) {
             return Err(DerError);
@@ -828,7 +918,9 @@ fn general_names(
     mut consume: impl FnMut(GeneralName<'_>),
 ) -> Result<(), DerError> {
     nonempty(names)?;
+    let mut remaining = MAX_SANS;
     while !names.is_empty() {
+        wire::charge_object(&mut remaining)?;
         consume(read_general_name(&mut names)?);
     }
     Ok(())
@@ -858,7 +950,9 @@ fn parse_aki(value: &[u8]) -> Result<Option<&[u8]>, DerError> {
 
 fn parse_aia(value: &[u8], mut record: impl FnMut(String, &str)) -> Result<(), DerError> {
     let mut fields = nonempty(wire::unwrapped(value, 16, true)?)?;
+    let mut remaining = MAX_AIA_ENTRIES;
     while !fields.is_empty() {
+        wire::charge_object(&mut remaining)?;
         let mut entry = wire::seq(&mut fields)?.content;
         let oid = wire::oid_text(wire::take(&mut entry, 0, 6, false)?.content)?;
         if let GeneralName::Uri(uri) = read_general_name(&mut entry)? {
@@ -871,7 +965,9 @@ fn parse_aia(value: &[u8], mut record: impl FnMut(String, &str)) -> Result<(), D
 
 fn parse_crl_points(value: &[u8], mut record: impl FnMut(&str)) -> Result<(), DerError> {
     let mut fields = nonempty(wire::unwrapped(value, 16, true)?)?;
+    let mut remaining = MAX_CRL_DP_ENTRIES;
     while !fields.is_empty() {
+        wire::charge_object(&mut remaining)?;
         let mut entry = wire::seq(&mut fields)?.content;
         let named = entry.first() == Some(&0xa0);
         if named {
@@ -898,6 +994,21 @@ fn parse_crl_points(value: &[u8], mut record: impl FnMut(&str)) -> Result<(), De
             return Err(DerError);
         }
         wire::finish(entry)?;
+    }
+    Ok(())
+}
+
+fn validate_policies(value: &[u8]) -> Result<(), DerError> {
+    let mut fields = nonempty(wire::unwrapped(value, 16, true)?)?;
+    let mut remaining = MAX_POLICY_OIDS;
+    while !fields.is_empty() {
+        wire::charge_object(&mut remaining)?;
+        let mut policy = wire::seq(&mut fields)?.content;
+        wire::take(&mut policy, 0, 6, false)?;
+        if !policy.is_empty() {
+            nonempty(wire::seq(&mut policy)?.content)?;
+        }
+        wire::finish(policy)?;
     }
     Ok(())
 }

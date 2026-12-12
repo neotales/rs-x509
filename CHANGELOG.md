@@ -10,54 +10,72 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - Added bounded PEM bundles, zeroizing PEM output, and caller-buffer and explicit-budget OpenSSH bcrypt derivation.
-- Added DER-first certificate and chain inspection, explicit certificate signature checks, and external PKCS#10 parsing with proof-of-possession verification.
-- Added the counted RFC 6187 chain and OCSP wire codec and CA-pinned OpenSSH `VerificationPolicy`.
+- Added DER-first certificate and chain inspection, explicit signature checks, and external PKCS#10 proof-of-possession verification with lazy extension inspection.
+- Added `Rfc6187Chain` for counted certificate and OCSP wire transport and `VerificationPolicy` for CA-pinned OpenSSH verification.
 - Added caller-owned `PrivateKey` and `PublicKey`, reusable `Issuer`, named PKI profiles, CRL distribution points, and `CertificateChain`.
-- Added key-first `RequestBuilder`, external CSR parsing and proof-of-possession verification, and issuance using an explicitly approved certificate profile.
-- Added CIDR `source-address` enforcement and a 2048-bit RSA floor to `VerificationPolicy`.
+- Added key-first `RequestBuilder` and CA issuance using an independently approved certificate profile.
 
 ### Changed
 
-- OpenSSH bcrypt derivation now returns `Zeroizing<Vec<u8>>` and defaults to a 4,096-round limit. Use `derive_key_with_max_rounds` for trusted offline data that needs a higher budget.
+- OpenSSH bcrypt derivation returns `Zeroizing<Vec<u8>>` and defaults to 4,096 rounds and 8,192 total blocks (`rounds × ceil(output_len / 32)`). `derive_key_with_max_rounds` retains the default block limit; `derive_key_with_limits` configures both for trusted offline data. SSH key-pair import reports `KdfWorkLimitExceeded` separately from a decryption failure.
 - PEM accepts LF and CRLF with ASCII whitespace only. Invalid requested labels and mismatched input labels are distinct errors.
-- **Breaking:** Generate or import a `PrivateKey` independently of the builders. Use `RequestBuilder::sign` for CSRs, `CertificateBuilder::self_sign` for self-signing, and a reusable `Issuer` for approved issuance. Use `as_der` and `to_pem` in place of public certificate and CSR fields.
-- **Breaking:** Defaults are `pki` and `pem`. Enable the SSH capabilities you use, or `ssh-compat` for all SSH modules.
-- **Breaking:** The former `ssh::{to_ssh_wire, from_ssh_wire, to_authorized_key, from_authorized_key}` are now explicitly `*_legacy_*` APIs for the original nonstandard two-string format. Use the `*_rfc6187_*` APIs for counted chains.
-- **Breaking:** OpenSSH embedded-key-only parsing and identity extraction are explicitly named untrusted operations. For CA-authenticated extraction, pass a `VerifiedCertificate` to `verified_openssh_certificate_to_x509_identity`.
-- **Breaking:** `ssh_keypair_to_x509` now returns shared certificate and key types with explicit exports, and no longer depends on `rcgen` or `ring`.
+- Defaults are `pki` and `pem`. docs.rs builds all features.
+- `ssh_keypair_to_x509` returns shared certificate and key types with explicit exports. This crate no longer depends on `rcgen`, `ring`, or `x509-parser`.
 
 ### Security
 
 - Unified structural DER checks across PEM and X.509 conversion, compare builder extension OIDs by canonical identity, and reject noncanonical SSH `mpint` encodings.
 - Bound PEM input before allocating, avoid growing private PEM buffers, and explicitly enable zeroization for the Blowfish key schedule and SHA-2 state.
 - Require critical CA Basic Constraints and certificate-signing Key Usage for issuers, enforce validity and path-length limits, and sign RSA artifacts with fallible, blinded operations without cloning private keys.
-- Bound SSH certificate, key and list inputs before allocating or deriving keys. Require balanced RSA imports with consistent CRT fields, default to a 2048-bit RSA floor for CA-pinned verification, and validate allowed source-address and force-command options.
-- Check ciphertext alignment before bcrypt and use checked UTC and duration arithmetic. Validate SAN, AIA, and CRL distribution points before issuance.
+- Bound SSH inputs before allocating or deriving keys, check ciphertext alignment, and require balanced RSA imports with consistent CRT fields. CA-pinned verification defaults to a 2048-bit RSA floor.
+- Reject unknown critical options and user-only `source-address` or `force-command` on host certificates. `VerificationPolicy::client_ip` opts into `source-address` and checks strict CIDRs against the trusted peer address. `force-command` requires explicit opt-in and caller enforcement.
+- Bound certificate and CSR object counts and the size of signed output before signing. Reject requests containing PKCS#9 `challengePassword`. Use zeroizing buffers for Ed25519 PKCS#8 import and export.
+- Enforce subject key-family Key Usage, a sole and critical `timeStamping` EKU, and stricter SAN, AIA, and CRL distribution point syntax.
+- Validate RFC 6187 leaf key contents, matching certificate signature identifiers, and OCSP status/response framing. Legacy SHA-1 RSA selection is explicit.
+- Manual release dispatch checks and dry-runs only, including when dispatched on a tag.
 
 ### Fixed
 
 - Fixed positive RSA high-bit `mpint` round trips and acceptance of valid short ECDSA scalars whose encoding totals `2*N` bytes.
-- Preserve a path-length constraint regardless of `.path_len().ca()` order and preserve non-20-byte issuer SKIs in the authority key identifier.
-- Document the inclusive RFC 5280 `notAfter` boundary.
+- Preserve non-20-byte issuer SKIs in the authority key identifier and use checked validity arithmetic. X.509 `notAfter` is inclusive.
 
 ### Migration
 
-- Replace builder-owned key generation and `build` with `PrivateKey::generate_*`, `CertificateBuilder::self_sign`, or `Issuer::issue`. Replace `build_request` with `RequestBuilder::sign(&key)`. Use `Issuer::issue_request` for verified requests and a CA-approved profile.
-- Replace builder `.generate_ecdsa_p256()`, `.generate_ecdsa_p384()`, and `.generate_ecdsa_p521()` with `PrivateKey::generate_p256()`, `generate_p384()`, and `generate_p521()`. Import keys with `PrivateKey::from_pkcs8_der` or `from_pkcs8_pem` instead of the builder's `private_key_pkcs8_der` or `private_key_pem`. Replace `.issuer(&ca)?.build()` with a reusable `Issuer` and `issuer.issue(&profile, &key.public_key())`.
-- Rename the former `ssh::to_ssh_wire` and `from_ssh_wire` to `to_legacy_ssh_wire` and `from_legacy_ssh_wire`; likewise use `to_legacy_authorized_key` and `from_legacy_authorized_key`. The `*_rfc6187_*` functions use counted chains and OCSP responses, not the legacy two-string format.
-- Replace embedded-key-only OpenSSH identity conversion with the explicitly untrusted APIs, or use `ssh_cert::verify_certificate_with_policy` and `openssh_cert::verified_openssh_certificate_to_x509_identity` for CA-authenticated identity conversion.
-- `openssh_bcrypt::derive_key` returns zeroizing output and has a 4,096-round default budget. Use `derive_key_with_max_rounds` for trusted input that needs a higher limit.
+- Build a checked `Validity::new(not_before, not_after)` or `Validity::from_now(duration)` and pass it to `CertificateBuilder::new(subject, validity)` instead of chaining `.subject()` and `.validity()`. Replace separate CA and path length setters with `ca_with_path_len(Option<u8>)` or `CertificateBuilder::intermediate_ca(subject, validity, limit)`. Convert former `Option<u32>` limits with a checked `u8` conversion.
+- Generate keys with `PrivateKey::generate_ed25519`, `generate_p256`, `generate_p384`, `generate_p521`, or `generate_rsa`. Replace the builder's `private_key_pkcs8_der` or `private_key_pem` with `PrivateKey::from_pkcs8_der` or `from_pkcs8_pem`. Use `self_sign(&key)` for self-signing and `RequestBuilder::sign(&key)` instead of `build_request`.
+- Replace `IssuerMaterial` with `Issuer::new(certificate, private_key)` or `Issuer::from_pem`. Replace `.issuer(&ca)?.build()` with `issuer.issue(&profile, &key.public_key())`. For a verified request use `issuer.issue_request(&verified, &approved)`. Use `as_der`, `to_pem`, and `to_pkcs8_pem` in place of direct fields. Replace `SigningHash` and `RsaPadding` with `SignatureScheme`, for example `SignatureScheme::RsaPssSha256`.
+- Replace `CertificateChain::intermediates()` with `after_leaf()`. It returns the unvalidated tail, including a root if one was supplied. `CertificateBuilder::tls_server` accepts arrays as well as vectors, and `CertificateBuilder::email` takes the mailbox string instead of a `SubjectAltName`.
+- Rename `ssh::to_ssh_wire` and `from_ssh_wire` to `to_legacy_ssh_wire` and `from_legacy_ssh_wire`; likewise use `to_legacy_authorized_key` and `from_legacy_authorized_key`. For RFC 6187 use `Rfc6187Chain` with the `*_rfc6187_*` functions; they do not read the legacy two-string format.
+- Rename `openssh_cert::parse` to `parse_untrusted_embedded_key`, `openssh_certificate_to_x509_identity` to `untrusted_openssh_certificate_to_x509_identity` for non-authentication use, and `OpenSshCertKind` to `OpenSshCertificateKind`. `openssh_cert::to_wire` is infallible. For authenticated identity extraction, call `ssh_cert::verify_certificate_with_policy(&wire, &policy)?` and pass `&verified` to `openssh_cert::verified_openssh_certificate_to_x509_identity`.
+- Rename `x509_to_openssh_certificate` to `sign_openssh_certificate_from_unvalidated_x509` when deliberately using X.509 as an unchecked source of key and validity. Prefer `sign_openssh_certificate(&ca_seed, &subject_key, valid_after, valid_before, &request)` with a caller-authorized key and interval.
 - Public errors marked `#[non_exhaustive]` require a wildcard arm in downstream matches.
-- SSH functionality is no longer enabled by default. Consumers such as `age`, `ssh`, `vaults`, and `vaelimago` must select their needed SSH features; `features = ["ssh-compat"]` enables the complete previous SSH feature set.
-- `rcgen` and `ring` have been removed.
 
-For a compatibility migration in each consumer's `Cargo.toml`:
+#### Consumer-specific dependency and source changes
 
-```toml
-neotales-x509 = { version = "0.1", features = ["ssh-compat"] }
-```
+`ssh-compat` restores feature availability, not old signatures or acceptance
+policy. Use the following narrower configurations:
 
-Replace `ssh-compat` with the narrower features the consumer actually uses.
+- **`neotales-age`**: use `version = "0.1", default-features = false, features = ["openssh-bcrypt"]`.
+  In `src/ssh.rs`, use the derived key directly instead of `Zeroizing::new(derived)`.
+  Retain the `EmptyPassword` mapping and wildcard. Report `RoundsExceedLimit` as
+  a work-budget refusal for encrypted keys above 4,096 rounds, not a passphrase failure.
+- **`neotales-ssh`**: use `version = "0.1", default-features = false, features = ["openssh-cert", "ssh-mldsa", "openssh-bcrypt"]`.
+  Remove the extra zeroizing wrapper in `src/openssh_key.rs`, map `RoundsExceedLimit`,
+  and add a wildcard for the non-exhaustive KDF error (including `BlocksExceedLimit`).
+  Keep the certificate re-exports in `src/cert.rs` as re-exports to preserve
+  type identity. Expose `VerificationPolicy` for peer-IP and other explicit
+  policy settings; the existing verifier now applies the RSA floor.
+- **`neotales-vaults`**: use `version = "0.1", optional = true, default-features = false, features = ["pem"]`.
+  Keep the existing validation in `src/crypto.rs`. Use `pem::encode_zeroizing`
+  directly for private-key PEM and retain zeroizing ownership of decoded private
+  DER. Its separate `rcgen` and `x509-parser` dependencies are unaffected.
+- **`vaelimago-ssh`**: use `version = "0.1", default-features = false, features = ["pki", "pem", "openssh-cert"]`.
+  In `crates/vaelimago-ssh/src/certs.rs`, replace
+  `new().subject().validity().generate_ed25519().build()` with checked `Validity`,
+  separate `PrivateKey::generate_ed25519()`, and
+  `CertificateBuilder::new(subject, validity).self_sign(&key)`. Return
+  `cert.to_pem()` and `key.to_pkcs8_pem()` instead of direct fields. Use the
+  actual DNS or IP SAN, not just a common name, for hostname-verified HTTPS.
 
 ## [0.0.0-alpha.7] - 2026-12-10
 

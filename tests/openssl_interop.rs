@@ -27,6 +27,11 @@ fn available() -> bool {
             true
         }
         Err(err) if err.kind() == ErrorKind::NotFound => {
+            assert!(
+                std::env::var_os("CI").is_none()
+                    && std::env::var_os("NEOTALES_REQUIRE_OPENSSL").is_none(),
+                "OpenSSL interop is required, but openssl was not found on PATH"
+            );
             eprintln!("Skipping OpenSSL interop: openssl not found on PATH");
             false
         }

@@ -7,8 +7,8 @@ use neotales_x509::{
     CertificateBuilder, DistinguishedName, PrivateKey, Validity,
     openssh_cert::{
         CertifiedPublicKey, OpenSshCertRequest, OpenSshCertificateKind,
-        parse_untrusted_embedded_key, to_wire, untrusted_openssh_certificate_to_x509_identity,
-        x509_to_openssh_certificate,
+        parse_untrusted_embedded_key, sign_openssh_certificate_from_unvalidated_x509, to_wire,
+        untrusted_openssh_certificate_to_x509_identity,
     },
 };
 
@@ -152,7 +152,7 @@ fn legacy_conversion_round_trips_a_high_bit_rsa_modulus() {
         critical_options: Vec::new(),
         extensions: Vec::new(),
     };
-    let wire = x509_to_openssh_certificate(der, &request, &[0xa5; 32]).unwrap();
+    let wire = sign_openssh_certificate_from_unvalidated_x509(der, &request, &[0xa5; 32]).unwrap();
     let certificate = parse_untrusted_embedded_key(&wire).unwrap();
     let CertifiedPublicKey::Rsa { modulus, .. } = certificate.certified_key() else {
         panic!("expected an RSA key");

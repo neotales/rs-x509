@@ -11,18 +11,21 @@ readme = "README.md"
 keywords = ["x509", "pki", "csr", "certificate", "ssh"]
 categories = ["cryptography", "network-programming"]
 
+[package.metadata.docs.rs]
+all-features = true
+
 [features]
 default = ["pki", "pem"]
 pem = ["dep:base64", "dep:zeroize"]
 inspect = ["dep:time", "dep:ed25519-dalek", "dep:p256", "dep:p384", "dep:p521", "dep:rsa", "dep:sha2"]
 pki = [
     "inspect", "dep:getrandom", "dep:subtle", "dep:zeroize", "zeroize/derive",
-    "dep:pkcs1", "ed25519-dalek/pkcs8", "p256/pkcs8", "p384/pkcs8", "p521/pkcs8",
+    "dep:pkcs1", "p256/pkcs8", "p384/pkcs8", "p521/pkcs8",
 ]
 openssh-bcrypt = ["dep:blowfish", "dep:sha2", "dep:zeroize"]
 openssh-cert = ["dep:ed25519-dalek", "dep:p256", "dep:p384", "dep:p521", "dep:rsa", "dep:sha2", "dep:subtle", "dep:zeroize", "dep:getrandom"]
 ssh-mldsa = ["openssh-cert", "dep:ml-dsa"]
-ssh-x509 = ["dep:base64"]
+ssh-x509 = ["dep:base64", "dep:ed25519-dalek", "dep:p256", "dep:p384", "dep:p521"]
 ssh-keypair = ["pki", "pem", "openssh-bcrypt", "dep:aes", "dep:ctr", "dep:base64"]
 ssh-compat = ["openssh-bcrypt", "openssh-cert", "ssh-mldsa", "ssh-x509", "ssh-keypair"]
 

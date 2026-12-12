@@ -59,6 +59,7 @@ impl RequestBuilder {
     }
 
     /// Replaces the requested Key Usage flags; an empty set omits the extension.
+    /// Signing checks them against the subject key family, as for certificates.
     #[must_use]
     pub fn key_usage(mut self, usage: KeyUsage) -> Self {
         self.extensions.usage = usage;
@@ -104,12 +105,17 @@ impl RequestBuilder {
             return Err(BuilderError::MissingSubject);
         }
         self.extensions.usage.validate_for(key.algorithm())?;
+        let public = key.public_key();
+        wire::check_output_budget([
+            self.subject.payload_len()?,
+            self.extensions.payload_len(0)?,
+            public.as_spki_der().len(),
+        ])?;
         let subject = self.subject.encode()?;
         let mut extensions = Vec::new();
         self.extensions
             .write_standard(&mut extensions, empty_subject)?;
         self.extensions.write_extra(&mut extensions);
-        let public = key.public_key();
         let mut info = Vec::new();
         write_sequence(&mut info, |out| {
             write_integer_unsigned(out, &[0]);
@@ -127,12 +133,10 @@ impl RequestBuilder {
         let scheme = self
             .scheme
             .unwrap_or_else(|| key.default_signature_scheme());
+        let algorithm = scheme.algorithm_der();
+        wire::check_signed_budget(&info, &algorithm, key.max_signature_len())?;
         let signature = key.sign(scheme, &info)?;
-        CertificateRequest::from_owned_der(wire::signed_sequence(
-            &info,
-            &scheme.algorithm_der(),
-            &signature,
-        ))
+        CertificateRequest::from_owned_der(wire::signed_sequence(&info, &algorithm, &signature))
     }
 
     /// Generates a new key and returns it alongside the signed request.
@@ -163,16 +167,14 @@ struct RequestIndex {
     subject: Range<usize>,
     spki: Range<usize>,
     extensions: ExtensionIndex,
-    challenge_password: bool,
 }
 
 impl fmt::Debug for CertificateRequest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // Never print raw CSR bytes or attribute values (notably challengePassword).
+        // Never print raw CSR bytes or attribute values.
         f.debug_struct("CertificateRequest")
             .field("der_len", &self.der.len())
             .field("signature_scheme", &self.signature_scheme())
-            .field("has_challenge_password", &self.has_challenge_password())
             .finish_non_exhaustive()
     }
 }
@@ -190,18 +192,19 @@ impl CertificateRequest {
     ///
     /// # Errors
     /// Rejects malformed or ambiguous DER, duplicate `extensionRequest` attributes,
-    /// and duplicate extension OIDs.
+    /// duplicate extension OIDs, the PKCS#9 `challengePassword` attribute,
+    /// and input over the size or count limits.
     pub fn from_der(der: &[u8]) -> Result<Self, BuilderError> {
-        let index = RequestIndex::parse(der).map_err(|_| BuilderError::InvalidRequest)?;
+        let index = RequestIndex::parse(der).map_err(RequestParseError::into_builder_error)?;
         Ok(Self {
             der: der.to_vec(),
             index,
         })
     }
 
-    #[cfg(any(feature = "pki", feature = "pem"))]
+    #[cfg(feature = "pki")]
     fn from_owned_der(der: Vec<u8>) -> Result<Self, BuilderError> {
-        let index = RequestIndex::parse(&der).map_err(|_| BuilderError::InvalidRequest)?;
+        let index = RequestIndex::parse(&der).map_err(RequestParseError::into_builder_error)?;
         Ok(Self { der, index })
     }
 
@@ -211,7 +214,7 @@ impl CertificateRequest {
     /// Rejects invalid framing or any request rejected by [`Self::from_der`].
     #[cfg(feature = "pem")]
     pub fn from_pem(pem: &str) -> Result<Self, BuilderError> {
-        Self::from_owned_der(pem::decode_der(pem, LABEL)?)
+        Self::from_der(&pem::decode_der_zeroizing(pem, LABEL)?)
     }
 
     /// Borrows the original request DER.
@@ -287,12 +290,6 @@ impl CertificateRequest {
         self.index.extensions.all(&self.der)
     }
 
-    /// Reports whether `challengePassword` is present without returning its value.
-    #[must_use]
-    pub const fn has_challenge_password(&self) -> bool {
-        self.index.challenge_password
-    }
-
     /// Verifies proof of possession against the exact original `CertificationRequestInfo`.
     ///
     /// This does not authorize the subject, names, extensions, or issuance.
@@ -310,22 +307,38 @@ impl CertificateRequest {
             &self.der[self.index.signature.clone()],
         )?;
         Ok(VerifiedCertificateRequest {
-            sans: self.requested_sans(),
-            usage: self.requested_key_usage(),
-            eku: self.requested_extended_key_usage(),
-            extensions: self.requested_extensions(),
-            key,
+            public_key: key,
             request: self,
         })
     }
 }
 
+enum RequestParseError {
+    Der,
+    ChallengePassword,
+}
+
+impl From<DerError> for RequestParseError {
+    fn from(_: DerError) -> Self {
+        Self::Der
+    }
+}
+
+impl RequestParseError {
+    const fn into_builder_error(self) -> BuilderError {
+        match self {
+            Self::Der => BuilderError::InvalidRequest,
+            Self::ChallengePassword => BuilderError::UnsupportedAttribute,
+        }
+    }
+}
+
 impl RequestIndex {
-    fn parse(der: &[u8]) -> Result<Self, DerError> {
+    fn parse(der: &[u8]) -> Result<Self, RequestParseError> {
         let signed = wire::parse_signed(der)?;
         let mut info = signed.body.content;
         if wire::take(&mut info, 0, 2, false)?.content != [0] {
-            return Err(DerError);
+            return Err(DerError.into());
         }
         let subject = wire::seq(&mut info)?;
         name::validate(subject.content)?;
@@ -333,7 +346,7 @@ impl RequestIndex {
         validate_spki_structure(spki.content)?;
         let attrs = wire::take(&mut info, 2, 0, true)?;
         wire::finish(info)?;
-        let (extensions, challenge_password) = parse_attributes(der, attrs.content)?;
+        let extensions = parse_attributes(der, attrs.content)?;
         Ok(Self {
             info: wire::range(der, signed.body.encoded),
             signature: wire::range(der, signed.signature),
@@ -341,44 +354,38 @@ impl RequestIndex {
             spki: wire::range(der, spki.encoded),
             scheme: SignatureScheme::parse(signed.algorithm).ok(),
             extensions,
-            challenge_password,
         })
     }
 }
 
-fn parse_attributes(der: &[u8], mut fields: &[u8]) -> Result<(ExtensionIndex, bool), DerError> {
+fn parse_attributes(der: &[u8], mut fields: &[u8]) -> Result<ExtensionIndex, RequestParseError> {
     let mut previous: Option<&[u8]> = None;
     let mut extensions = None;
-    let mut challenge = false;
     while !fields.is_empty() {
         let attr = wire::seq(&mut fields)?;
         if previous.is_some_and(|prev| prev > attr.encoded) {
-            return Err(DerError); // The [0] attributes field is an IMPLICIT SET OF.
+            return Err(DerError.into()); // The [0] attributes field is an IMPLICIT SET OF.
         }
         previous = Some(attr.encoded);
         let mut attr = attr.content;
         let oid = wire::take(&mut attr, 0, 6, false)?.content;
+        if oid == CHALLENGE_PASSWORD {
+            return Err(RequestParseError::ChallengePassword);
+        }
         let mut values = wire::take(&mut attr, 0, 17, true)?.content;
         wire::finish(attr)?;
         if values.is_empty() {
-            return Err(DerError);
+            return Err(DerError.into());
         }
         if oid == EXTENSION_REQUEST_OID {
             if extensions.is_some() {
-                return Err(DerError);
+                return Err(DerError.into());
             }
             extensions = Some(ExtensionIndex::parse(der, wire::seq(&mut values)?)?);
             wire::finish(values)?;
-        } else if oid == CHALLENGE_PASSWORD {
-            if challenge {
-                return Err(DerError);
-            }
-            wire::take_any(&mut values)?;
-            wire::finish(values)?;
-            challenge = true;
         }
     }
-    Ok((extensions.unwrap_or_default(), challenge))
+    Ok(extensions.unwrap_or_default())
 }
 
 /// A request whose signature proved possession of its embedded key.
@@ -388,11 +395,7 @@ fn parse_attributes(der: &[u8], mut fields: &[u8]) -> Result<(ExtensionIndex, bo
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct VerifiedCertificateRequest {
     request: CertificateRequest,
-    key: PublicKey,
-    sans: Vec<SubjectAltName>,
-    usage: Option<KeyUsage>,
-    eku: Vec<ExtendedKeyUsage>,
-    extensions: Vec<ParsedExtension>,
+    public_key: PublicKey,
 }
 
 impl VerifiedCertificateRequest {
@@ -411,7 +414,7 @@ impl VerifiedCertificateRequest {
     /// Borrows the public key that verified the request.
     #[must_use]
     pub const fn public_key(&self) -> &PublicKey {
-        &self.key
+        &self.public_key
     }
 
     /// Borrows the original requested subject Name DER.
@@ -428,27 +431,27 @@ impl VerifiedCertificateRequest {
         self.request.subject()
     }
 
-    /// Borrows the supported requested SAN forms.
+    /// Decodes the supported requested SAN forms on demand.
     #[must_use]
-    pub fn requested_sans(&self) -> &[SubjectAltName] {
-        &self.sans
+    pub fn requested_sans(&self) -> Vec<SubjectAltName> {
+        self.request.requested_sans()
     }
 
     /// Returns the requested Key Usage flags, if present.
     #[must_use]
-    pub const fn requested_key_usage(&self) -> Option<KeyUsage> {
-        self.usage
+    pub fn requested_key_usage(&self) -> Option<KeyUsage> {
+        self.request.requested_key_usage()
     }
 
-    /// Borrows the requested Extended Key Usage purposes in wire order.
+    /// Decodes the requested Extended Key Usage purposes in wire order on demand.
     #[must_use]
-    pub fn requested_extended_key_usage(&self) -> &[ExtendedKeyUsage] {
-        &self.eku
+    pub fn requested_extended_key_usage(&self) -> Vec<ExtendedKeyUsage> {
+        self.request.requested_extended_key_usage()
     }
 
-    /// Borrows all requested extensions, including unknown ones.
+    /// Decodes all requested extensions on demand, including unknown ones.
     #[must_use]
-    pub fn requested_extensions(&self) -> &[ParsedExtension] {
-        &self.extensions
+    pub fn requested_extensions(&self) -> Vec<ParsedExtension> {
+        self.request.requested_extensions()
     }
 }

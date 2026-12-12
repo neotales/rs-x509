@@ -107,6 +107,8 @@ pub enum SshKeyError {
     KeyMismatch,
     /// The OpenSSH private key is encrypted or cannot be decrypted.
     EncryptedKey,
+    /// The OpenSSH bcrypt parameters exceed the import work budget.
+    KdfWorkLimitExceeded,
     /// A private-key, public-key, cipher, or KDF algorithm is unsupported.
     UnsupportedAlgorithm,
     /// The certificate subject or validity request is invalid.
@@ -126,6 +128,7 @@ impl std::fmt::Display for SshKeyError {
             Self::InvalidPublicKey => "invalid SSH public key",
             Self::KeyMismatch => "SSH private and public keys do not match",
             Self::EncryptedKey => "encrypted SSH private key could not be decrypted",
+            Self::KdfWorkLimitExceeded => "OpenSSH bcrypt parameters exceed the import work budget",
             Self::UnsupportedAlgorithm => "unsupported SSH key or encryption algorithm",
             Self::InvalidCertificateRequest => "invalid X.509 certificate request",
             Self::LimitExceeded => "SSH key input exceeds a size limit",
@@ -155,7 +158,8 @@ impl std::error::Error for SshKeyError {}
 ///
 /// Returns [`SshKeyError`] when private or public key parsing fails, an
 /// encrypted key cannot be decrypted, the keys do not match, the algorithm is
-/// unsupported, or the certificate request is invalid.
+/// unsupported, or the certificate request is invalid. A bcrypt budget refusal
+/// is [`SshKeyError::KdfWorkLimitExceeded`]; retrying another passphrase will not help.
 pub fn ssh_keypair_to_x509(
     private_key: &str,
     public_key: &str,
@@ -296,11 +300,11 @@ fn parse_openssh_private(
                 .read_string()
                 .ok_or(SshKeyError::InvalidPrivateKey)?;
             let rounds = options.read_u32().ok_or(SshKeyError::InvalidPrivateKey)?;
-            if !options.is_empty()
-                || !(1..=MAX_BCRYPT_SALT).contains(&salt.len())
-                || !(1..=openssh_bcrypt::DEFAULT_MAX_ROUNDS).contains(&rounds)
-            {
+            if !options.is_empty() || !(1..=MAX_BCRYPT_SALT).contains(&salt.len()) || rounds == 0 {
                 return Err(SshKeyError::InvalidPrivateKey);
+            }
+            if rounds > openssh_bcrypt::DEFAULT_MAX_ROUNDS {
+                return Err(SshKeyError::KdfWorkLimitExceeded);
             }
             OpenSshProtection::Aes256Ctr { salt, rounds }
         }
@@ -340,7 +344,13 @@ fn parse_openssh_private(
                 openssh_bcrypt::DEFAULT_MAX_ROUNDS,
                 &mut derived[..],
             )
-            .map_err(|_| SshKeyError::EncryptedKey)?;
+            .map_err(|error| match error {
+                openssh_bcrypt::OpenSshBcryptError::RoundsExceedLimit
+                | openssh_bcrypt::OpenSshBcryptError::BlocksExceedLimit => {
+                    SshKeyError::KdfWorkLimitExceeded
+                }
+                _ => SshKeyError::EncryptedKey,
+            })?;
             let (key, iv) = derived.split_at(32);
             let mut stream = ctr::Ctr128BE::<aes::Aes256>::new_from_slices(key, iv)
                 .map_err(|_| SshKeyError::EncryptedKey)?;
@@ -655,10 +665,7 @@ mod tests {
     use crate::rsa_components::{encode_pkcs1, encode_pkcs8};
     use base64::Engine as _;
     use base64::engine::general_purpose::STANDARD;
-    use ed25519_dalek::{
-        SigningKey, VerifyingKey,
-        pkcs8::{DecodePrivateKey as _, DecodePublicKey as _},
-    };
+    use ed25519_dalek::SigningKey;
     use pkcs1::der::{Decode as _, asn1::AsUintRef as _};
     use rsa::PrivateKey;
     use rsa::traits::PublicKeyParts as _;
@@ -811,14 +818,11 @@ mod tests {
             .expect("OpenSSH Ed25519 key pair should convert");
 
         let der = result.private_key().to_pkcs8_der().unwrap();
-        let decoded =
-            SigningKey::from_pkcs8_der(&der).expect("generated PKCS#8 Ed25519 key should decode");
-        assert_eq!(decoded.to_bytes(), seed);
-        let public = VerifyingKey::from_public_key_der(result.public_key().as_spki_der())
-            .expect("generated SubjectPublicKeyInfo should decode");
+        let decoded = crate::PrivateKey::from_pkcs8_der(&der).unwrap();
+        assert!(decoded.public_key().same_key(&result.public_key()));
         assert_eq!(
-            public.to_bytes(),
-            SigningKey::from_bytes(&seed).verifying_key().to_bytes()
+            &result.public_key().as_spki_der()[12..],
+            SigningKey::from_bytes(&seed).verifying_key().as_bytes()
         );
         assert!(
             result
@@ -848,11 +852,13 @@ mod tests {
         let mut private_section = ed25519_private_section(&seed);
         private_section.resize(private_section.len().next_multiple_of(16), 0);
         let mut kdf_options = ssh_string(b"test salt");
+        let rounds_offset = kdf_options.len();
         kdf_options.extend_from_slice(&1_u32.to_be_bytes());
 
         let mut blob = OPENSSH_MAGIC.to_vec();
         blob.extend_from_slice(&ssh_string(b"aes256-ctr"));
         blob.extend_from_slice(&ssh_string(b"bcrypt"));
+        let rounds_offset = blob.len() + 4 + rounds_offset;
         blob.extend_from_slice(&ssh_string(&kdf_options));
         blob.extend_from_slice(&1_u32.to_be_bytes());
         blob.extend_from_slice(&ssh_string(&public_blob));
@@ -864,6 +870,13 @@ mod tests {
         assert_eq!(
             ssh_keypair_to_x509(&private_key, &public_key, &request(), None).unwrap_err(),
             SshKeyError::EncryptedKey
+        );
+        blob[rounds_offset..rounds_offset + 4].copy_from_slice(&4097_u32.to_be_bytes());
+        let over_budget = pem::encode_zeroizing("OPENSSH PRIVATE KEY", &blob).unwrap();
+        assert_eq!(
+            ssh_keypair_to_x509(&over_budget, &public_key, &request(), Some(b"password"))
+                .unwrap_err(),
+            SshKeyError::KdfWorkLimitExceeded
         );
     }
 }

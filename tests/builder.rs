@@ -104,7 +104,7 @@ fn check_hierarchy(root_key: PrivateKey, intermediate_key: PrivateKey, scheme: S
             ExtendedKeyUsage::CodeSigning,
         ),
         (
-            CertificateBuilder::email(name("Email signer"), email("alice@example.test"), window()),
+            CertificateBuilder::email(name("Email signer"), "alice@example.test", window()),
             ExtendedKeyUsage::EmailProtection,
         ),
     ] {
@@ -223,7 +223,6 @@ fn proof_of_possession_does_not_authorize_requested_fields() {
         );
         let parsed = CertificateRequest::from_der(request.as_der()).unwrap();
         assert_eq!(parsed, request);
-        assert!(!parsed.has_challenge_password());
         let mut trailing = parsed.as_der().to_vec();
         trailing.push(0);
         assert_eq!(
@@ -407,7 +406,7 @@ fn leaf_first_bundle_preserves_order_without_validating_a_path() {
     assert_eq!(bundle.len(), 3);
     assert!(!bundle.is_empty());
     assert_eq!(bundle.leaf(), &leaf);
-    assert_eq!(bundle.intermediates(), &bundle.as_slice()[1..]);
+    assert_eq!(bundle.after_leaf(), &bundle.as_slice()[1..]);
     #[cfg(feature = "pem")]
     {
         let pem = bundle.to_pem().unwrap();
@@ -766,6 +765,10 @@ fn validates_san_aia_and_crl_locations_before_signing() {
         "a@*.example.test",
         "a\t@example.test",
         "a\0@example.test",
+        ".alice@example.test",
+        "alice.@example.test",
+        "a..b@example.test",
+        "\"alice\"@example.test",
     ] {
         assert_eq!(
             leaf().add_san(email(mailbox)).self_sign(&key),
@@ -775,6 +778,7 @@ fn validates_san_aia_and_crl_locations_before_signing() {
     }
     for uri in [
         "relative",
+        "urn:",
         "https://",
         "https:///path",
         "://host.test",
@@ -786,6 +790,10 @@ fn validates_san_aia_and_crl_locations_before_signing() {
         "https://host.test/%zz",
         "https://host.test:xyz/a",
         "https://[not-a-literal]/",
+        "https://[v1.abc]/",
+        "https://a_b.test/a",
+        "https://192.0.2.999/a",
+        "https://exa%6dple.test/a",
         "https://host.test/a#b#c",
     ] {
         assert_eq!(
@@ -806,13 +814,204 @@ fn validates_san_aia_and_crl_locations_before_signing() {
             "{uri:?}"
         );
     }
-    for upn in ["no-at", "a\0@example.test", "a\u{85}@example.test"] {
+    for upn in [
+        "no-at",
+        "a\0@example.test",
+        "a\u{85}@example.test",
+        "@example.test",
+        "a@",
+        "a@realm..test",
+        "a b@example.test",
+        "a@*.example.test",
+    ] {
         let name = SubjectAltName::UserPrincipalName(upn.into());
         assert_eq!(
             RequestBuilder::empty_subject().add_san(name).sign(&key),
             Err(BuilderError::InvalidSan)
         );
     }
+}
+
+#[test]
+fn supports_absolute_uri_sans_but_requires_a_retrieval_scheme_for_aia_and_crls() {
+    let key = PrivateKey::generate_ed25519().unwrap();
+    let leaf = || CertificateBuilder::new(name("Leaf"), window());
+    let valid_sans = [
+        "urn:uuid:550e8400-e29b-41d4-a716-446655440000",
+        "https://example.com/id",
+        "spiffe://example.org/workload",
+        "custom:/path?q",
+        "https://192.0.2.1/a",
+        "https://[2001:db8::1]:443/a",
+    ]
+    .map(|uri| SubjectAltName::Uri(uri.into()));
+    let cert = leaf()
+        .san(valid_sans.clone())
+        .add_san(email("alice.ops+test@example.test"))
+        .add_san(SubjectAltName::UserPrincipalName(
+            "älice@example.test".into(),
+        ))
+        .add_aia_ca_issuers("LDAP://directory.example/ca")
+        .add_crl_distribution_point("https://pki.example/crl")
+        .self_sign(&key)
+        .unwrap();
+    assert!(cert.subject_alt_names().starts_with(&valid_sans));
+
+    for non_retrieval in [
+        "urn:oid:1.2.3",
+        "spiffe://example.org/workload",
+        "https:/cert",
+    ] {
+        assert_eq!(
+            leaf().add_aia_ocsp(non_retrieval).self_sign(&key),
+            Err(BuilderError::InvalidAuthorityInfoAccess)
+        );
+        assert_eq!(
+            leaf()
+                .add_crl_distribution_point(non_retrieval)
+                .self_sign(&key),
+            Err(BuilderError::InvalidCrlDistributionPoint)
+        );
+    }
+}
+
+#[test]
+fn restricts_key_usage_by_subject_key_family_for_certificates_and_csrs() {
+    for (key, allowed, refused) in [
+        (
+            PrivateKey::generate_rsa(2048).unwrap(),
+            KeyUsage::KEY_ENCIPHERMENT,
+            KeyUsage::KEY_AGREEMENT,
+        ),
+        (
+            PrivateKey::generate_p256().unwrap(),
+            KeyUsage::KEY_AGREEMENT,
+            KeyUsage::KEY_ENCIPHERMENT,
+        ),
+        (
+            PrivateKey::generate_ed25519().unwrap(),
+            KeyUsage::DIGITAL_SIGNATURE,
+            KeyUsage::DATA_ENCIPHERMENT,
+        ),
+    ] {
+        let profile = || CertificateBuilder::new(name("Usage"), window());
+        let request = || RequestBuilder::new(name("Usage"));
+        assert_eq!(
+            profile()
+                .key_usage(allowed)
+                .self_sign(&key)
+                .unwrap()
+                .key_usage(),
+            Some(allowed)
+        );
+        assert!(request().key_usage(allowed).sign(&key).is_ok());
+        assert_eq!(
+            profile().key_usage(refused).self_sign(&key),
+            Err(BuilderError::InvalidKeyUsage)
+        );
+        assert_eq!(
+            request().key_usage(refused).sign(&key),
+            Err(BuilderError::InvalidKeyUsage)
+        );
+    }
+}
+
+#[test]
+fn timestamping_is_critical_and_exclusive() {
+    let key = PrivateKey::generate_ed25519().unwrap();
+    let profile = || CertificateBuilder::timestamping(name("Timestamping"), window());
+    let cert = profile().self_sign(&key).unwrap();
+    assert_eq!(cert.extended_key_usage(), [ExtendedKeyUsage::TimeStamping]);
+    assert!(
+        cert.extensions()
+            .iter()
+            .any(|ext| { ext.oid == neotales_x509::EXTENDED_KEY_USAGE && ext.critical })
+    );
+    for timestamping in [
+        ExtendedKeyUsage::TimeStamping,
+        ExtendedKeyUsage::Oid(neotales_x509::oids::TIME_STAMPING.into()),
+    ] {
+        assert_eq!(
+            profile()
+                .extended_key_usage([timestamping, ExtendedKeyUsage::ServerAuth])
+                .self_sign(&key),
+            Err(BuilderError::InvalidExtendedKeyUsage)
+        );
+    }
+}
+
+#[test]
+fn builders_refuse_excessive_objects_and_encoded_output_before_signing() {
+    let key = PrivateKey::generate_ed25519().unwrap();
+    let leaf = || CertificateBuilder::new(name("Budget"), window());
+    let request = || RequestBuilder::new(name("Budget"));
+    let many_sans = vec![dns("leaf.example"); 257];
+    assert!(request().san(many_sans[..256].to_vec()).sign(&key).is_ok());
+    assert_eq!(
+        request().san(many_sans.clone()).sign(&key),
+        Err(BuilderError::LimitExceeded)
+    );
+    assert_eq!(
+        leaf().san(many_sans).self_sign(&key),
+        Err(BuilderError::LimitExceeded)
+    );
+    let ekus = (0..65)
+        .map(|n| ExtendedKeyUsage::Oid(format!("1.2.3.{n}")))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        request().extended_key_usage(ekus).sign(&key),
+        Err(BuilderError::LimitExceeded)
+    );
+    let many_rdns = (0..65).fold(DistinguishedName::new(), |dn, _| dn.common_name("RDN"));
+    assert_eq!(
+        CertificateBuilder::new(many_rdns, window()).self_sign(&key),
+        Err(BuilderError::LimitExceeded)
+    );
+    let policies = (0..65).map(|n| format!("1.2.3.{n}"));
+    assert_eq!(
+        leaf().certificate_policies(policies).self_sign(&key),
+        Err(BuilderError::LimitExceeded)
+    );
+    let uri = "https://pki.example/crl";
+    assert_eq!(
+        leaf()
+            .crl_distribution_points(std::iter::repeat_n(uri, 65))
+            .self_sign(&key),
+        Err(BuilderError::LimitExceeded)
+    );
+    let too_much_aia = (0..65).fold(leaf(), |profile, _| profile.add_aia_ocsp(uri));
+    assert_eq!(
+        too_much_aia.self_sign(&key),
+        Err(BuilderError::LimitExceeded)
+    );
+    let many_extensions = (0..127).fold(leaf(), |profile, n| {
+        profile
+            .extra_extension(format!("1.2.3.{n}"), false, [5, 0])
+            .unwrap()
+    });
+    assert_eq!(
+        many_extensions.self_sign(&key),
+        Err(BuilderError::LimitExceeded)
+    );
+
+    // The raw inputs fit, but the encoded document with a signature cannot.
+    // A mismatched signature scheme would otherwise fail inside the signer.
+    let huge = format!("urn:example:{}", "x".repeat(1024 * 1024 - 160));
+    let san = SubjectAltName::Uri(huge);
+    assert_eq!(
+        request()
+            .add_san(san.clone())
+            .signature_scheme(SignatureScheme::EcdsaSha256)
+            .sign(&key),
+        Err(BuilderError::LimitExceeded)
+    );
+    assert_eq!(
+        leaf()
+            .add_san(san)
+            .signature_scheme(SignatureScheme::EcdsaSha256)
+            .self_sign(&key),
+        Err(BuilderError::LimitExceeded)
+    );
 }
 
 #[test]

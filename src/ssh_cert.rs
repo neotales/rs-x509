@@ -198,6 +198,8 @@ pub enum CertificateError {
     RsaKeyTooSmall,
     /// The client address is outside the signed `source-address` ranges.
     SourceAddressMismatch,
+    /// A `source-address` restriction requires a trusted client IP.
+    MissingClientIp,
     /// An option or extension name is not valid UTF-8.
     InvalidOptionName,
     /// An option or extension name occurs more than once.
@@ -212,7 +214,7 @@ pub enum CertificateError {
     SignatureKeyMismatch,
     /// The supplied CA public key is malformed.
     InvalidCaPublicKey,
-    /// A critical option was not present in the caller's allow list.
+    /// A critical option is unknown or has no explicit enforcement policy.
     CriticalOptionNotAllowed,
     /// The certificate role does not match the expected role.
     TypeMismatch,
@@ -263,6 +265,9 @@ impl fmt::Display for CertificateError {
             }
             Self::SourceAddressMismatch => {
                 formatter.write_str("client IP does not match the SSH certificate source-address")
+            }
+            Self::MissingClientIp => {
+                formatter.write_str("SSH certificate source-address requires a trusted client IP")
             }
             Self::InvalidOptionName => {
                 formatter.write_str("SSH certificate option name is invalid")
@@ -720,11 +725,12 @@ pub(crate) fn verify_embedded_key(wire: &[u8]) -> Result<Certificate, Certificat
 /// `ssh-ed25519` public-key blob for an Ed25519 CA. RSA, ECDSA and ML-DSA CAs are
 /// supplied as their normal public-key blobs. The certificate's signature
 /// must verify strictly with the embedded signature key, which must identify
-/// the same key as `ca_public_key`. `allowed_critical_options` is an explicit
-/// allowlist; callers must enforce all allowed restrictions. Prefer
-/// [`verify_certificate_with_policy`] to enforce `source-address` against a
-/// client IP. Unknown extensions are retained and ignored for authorization. `now` is a Unix
-/// timestamp in seconds and must satisfy `valid_after <= now < valid_before`.
+/// the same key as `ca_public_key`. `allowed_critical_options` can only opt
+/// into caller enforcement of `force-command`. Unknown critical options
+/// always fail, and `source-address` cannot pass without a client IP. Use
+/// [`verify_certificate_with_policy`] for `source-address`. Unknown extensions
+/// are retained and ignored for authorization. `now` is a Unix timestamp
+/// in seconds and must satisfy `valid_after <= now < valid_before`.
 ///
 /// The expected principal is compared byte-for-byte with one of the nested
 /// principal strings. An empty principal list therefore does not match a
@@ -753,17 +759,15 @@ pub fn verify_certificate(
 
 /// CA pin and application policy for verifying an OpenSSH certificate.
 ///
-/// Critical options are rejected by default. If you allow `force-command`,
-/// enforce that command before granting access. If you allow `source-address`
-/// without setting [`Self::client_ip`], enforce the address restriction yourself.
-/// You must understand and enforce any other explicitly allowed critical option.
+/// Critical options are rejected by default. `force-command` and `source-address`
+/// apply only to user certificates. Unknown critical options always fail.
 #[derive(Clone, Copy, Debug)]
 pub struct VerificationPolicy<'a> {
     expected_ca_key_blob: &'a [u8],
     expected_type: CertificateType,
     expected_principal: &'a str,
     now: u64,
-    allowed_critical_options: &'a [&'a str],
+    allow_force_command: bool,
     client_ip: Option<IpAddr>,
     allow_legacy_1024_rsa: bool,
 }
@@ -784,21 +788,38 @@ impl<'a> VerificationPolicy<'a> {
             expected_type,
             expected_principal,
             now,
-            allowed_critical_options: &[],
+            allow_force_command: false,
             client_ip: None,
             allow_legacy_1024_rsa: false,
         }
     }
 
-    /// Replaces the critical-option allowlist. See the enforcement obligations
-    /// on [`VerificationPolicy`] before allowing any names.
+    /// Compatibility setter: only `force-command` in `names` has an effect.
+    ///
+    /// Use [`Self::allow_force_command_for_caller_enforcement`] instead.
+    /// `source-address` always requires [`Self::client_ip`].
     #[must_use]
-    pub const fn allowed_critical_options(mut self, names: &'a [&'a str]) -> Self {
-        self.allowed_critical_options = names;
+    pub fn allowed_critical_options(self, names: &[&str]) -> Self {
+        self.allow_force_command_for_caller_enforcement(
+            names.contains(&CRITICAL_OPTION_FORCE_COMMAND),
+        )
+    }
+
+    /// Allows `force-command` on user certificates for enforcement by the caller.
+    ///
+    /// The verifier checks its encoding but does not run or enforce the command.
+    /// Enable this only if the caller enforces the returned command before
+    /// granting access.
+    #[must_use]
+    pub const fn allow_force_command_for_caller_enforcement(mut self, allow: bool) -> Self {
+        self.allow_force_command = allow;
         self
     }
 
-    /// Enforces `source-address`, if present and allowed, against this client IP.
+    /// Allows and enforces `source-address` against this trusted peer IP.
+    ///
+    /// Supply the observed client address, not a claim from the client.
+    /// IPv4 and IPv6 (including mapped addresses) are distinct families.
     #[must_use]
     pub const fn client_ip(mut self, ip: IpAddr) -> Self {
         self.client_ip = Some(ip);
@@ -1754,20 +1775,26 @@ fn verify_policy(
     certificate: &Certificate,
     policy: &VerificationPolicy<'_>,
 ) -> Result<(), CertificateError> {
-    for option in &certificate.critical_options {
-        if !policy.allowed_critical_options.contains(&option.name()) {
-            return Err(CertificateError::CriticalOptionNotAllowed);
-        }
-    }
-    validate_critical_values(
-        certificate.source_address(),
-        certificate.force_command(),
-        policy.client_ip,
-    )?;
-
     if certificate.role != policy.expected_type {
         return Err(CertificateError::TypeMismatch);
     }
+    let source = certificate.source_address();
+    let command = certificate.force_command();
+    validate_user_option_role(certificate.role, source, command)?;
+    for option in &certificate.critical_options {
+        match option.name() {
+            CRITICAL_OPTION_SOURCE_ADDRESS => {}
+            CRITICAL_OPTION_FORCE_COMMAND if policy.allow_force_command => {}
+            _ => return Err(CertificateError::CriticalOptionNotAllowed),
+        }
+    }
+    if let Some(source) = source {
+        let ip = policy.client_ip.ok_or(CertificateError::MissingClientIp)?;
+        if !source_address_matches(source, Some(ip))? {
+            return Err(CertificateError::SourceAddressMismatch);
+        }
+    }
+    validate_force_command(command)?;
     if policy.now < certificate.valid_after {
         return Err(CertificateError::NotYetValid);
     }
@@ -1784,42 +1811,67 @@ fn verify_policy(
     Ok(())
 }
 
-pub(crate) fn validate_critical_values(
+pub(crate) fn validate_user_option_role(
+    role: CertificateType,
     source_address: Option<&[u8]>,
     force_command: Option<&[u8]>,
-    client_ip: Option<IpAddr>,
 ) -> Result<(), CertificateError> {
-    if let Some(value) = source_address {
-        let mut matches = client_ip.is_none();
-        let ranges =
-            std::str::from_utf8(value).map_err(|_| CertificateError::InvalidCriticalOption)?;
-        for range in ranges.split(',') {
-            let (network, prefix) = range
-                .split_once('/')
-                .ok_or(CertificateError::InvalidCriticalOption)?;
-            if prefix.is_empty() || !prefix.bytes().all(|byte| byte.is_ascii_digit()) {
-                return Err(CertificateError::InvalidCriticalOption);
-            }
-            let prefix: u32 = prefix
-                .parse()
-                .map_err(|_| CertificateError::InvalidCriticalOption)?;
-            let network: IpAddr = network
-                .parse()
-                .map_err(|_| CertificateError::InvalidCriticalOption)?;
-            matches |= match (network, client_ip) {
-                (IpAddr::V4(network), client) if prefix <= 32 => {
-                    matches!(client, Some(IpAddr::V4(ip)) if prefix == 0 || (u32::from(network) ^ u32::from(ip)) >> (32 - prefix) == 0)
-                }
-                (IpAddr::V6(network), client) if prefix <= 128 => {
-                    matches!(client, Some(IpAddr::V6(ip)) if prefix == 0 || (u128::from(network) ^ u128::from(ip)) >> (128 - prefix) == 0)
-                }
-                _ => return Err(CertificateError::InvalidCriticalOption),
-            };
-        }
-        if !matches {
-            return Err(CertificateError::SourceAddressMismatch);
-        }
+    if role != CertificateType::User && (source_address.is_some() || force_command.is_some()) {
+        return Err(CertificateError::InvalidCriticalOption);
     }
+    Ok(())
+}
+
+// Without a client IP (issuance only), validate the entire list and return no match.
+pub(crate) fn source_address_matches(
+    value: &[u8],
+    client_ip: Option<IpAddr>,
+) -> Result<bool, CertificateError> {
+    let invalid = CertificateError::InvalidCriticalOption;
+    let ranges = std::str::from_utf8(value).map_err(|_| invalid)?;
+    let mut matched = false;
+    for range in ranges.split(',') {
+        let (network, prefix) = range
+            .split_once('/')
+            .map_or((range, None), |(addr, prefix)| (addr, Some(prefix)));
+        let network: IpAddr = network.parse().map_err(|_| invalid)?;
+        let (bits, width, peer) = match network {
+            IpAddr::V4(network) => (
+                u128::from(u32::from(network)),
+                32,
+                match client_ip {
+                    Some(IpAddr::V4(ip)) => Some(u128::from(u32::from(ip))),
+                    _ => None,
+                },
+            ),
+            IpAddr::V6(network) => (
+                u128::from(network),
+                128,
+                match client_ip {
+                    Some(IpAddr::V6(ip)) => Some(u128::from(ip)),
+                    _ => None,
+                },
+            ),
+        };
+        let prefix = if let Some(prefix) = prefix {
+            if prefix.is_empty() || !prefix.bytes().all(|byte| byte.is_ascii_digit()) {
+                return Err(invalid);
+            }
+            prefix.parse::<u32>().map_err(|_| invalid)?
+        } else {
+            width // OpenSSH also accepts a bare address as an exact host.
+        };
+        let host_bits = width.checked_sub(prefix).ok_or(invalid)?;
+        let network_mask = u128::MAX.checked_shl(host_bits).unwrap_or(0);
+        if bits & !network_mask != 0 {
+            return Err(invalid);
+        }
+        matched |= peer.is_some_and(|ip| ip & network_mask == bits);
+    }
+    Ok(matched)
+}
+
+pub(crate) fn validate_force_command(force_command: Option<&[u8]>) -> Result<(), CertificateError> {
     if let Some(value) = force_command
         && (value.is_empty() || value.contains(&0) || std::str::from_utf8(value).is_err())
     {
@@ -1834,7 +1886,7 @@ mod policy_tests {
         CertificateError, MAX_EXTENSIONS, MAX_OPTIONS, MAX_PRINCIPALS, SSH_ECDSA_SHA2_NISTP256,
         SSH_MLDSA44_CERT_V01, SSH_MLDSA44_ED25519_CERT, SUPPORTED_CERTIFICATE_ALGORITHMS,
         WireError, Writer, decode_ecdsa_scalars, parse_critical_options, parse_options,
-        parse_principals, validate_critical_values,
+        parse_principals, source_address_matches, validate_force_command,
     };
     use std::error::Error as _;
 
@@ -1869,26 +1921,48 @@ mod policy_tests {
         let ip = Some("192.0.2.1".parse().unwrap());
         for ranges in [
             &b""[..],
-            b"192.0.2.0",
             b"192.0.2.0/33",
             b"2001:db8::/129",
+            b"192.0.2.1/24",
+            b"1.2.3.4/0",
+            b"2001:db8::1/32",
+            b"::1/0",
             b"192.0.2.0/24,",
             b"192.0.2.0/24,2001:db8::/+32",
         ] {
             assert_eq!(
-                validate_critical_values(Some(ranges), None, ip),
+                source_address_matches(ranges, ip),
                 Err(CertificateError::InvalidCriticalOption)
             );
         }
         for command in [&b""[..], b"echo\0bad", b"\xfe"] {
             assert_eq!(
-                validate_critical_values(None, Some(command), None),
+                validate_force_command(Some(command)),
                 Err(CertificateError::InvalidCriticalOption)
             );
         }
-        assert!(
-            validate_critical_values(Some(b"0.0.0.0/0,::/0"), Some(b"/usr/bin/true"), ip).is_ok()
-        );
+        assert_eq!(source_address_matches(b"0.0.0.0/0,::/0", ip), Ok(true));
+        assert!(validate_force_command(Some(b"/usr/bin/true")).is_ok());
+    }
+
+    #[test]
+    fn cidr_masks_respect_endpoints_and_address_families() {
+        for (range, peer, expected) in [
+            ("192.0.2.0/24", "192.0.2.255", true),
+            ("192.0.2.1/32", "192.0.2.1", true),
+            ("192.0.2.1/32", "192.0.2.2", false),
+            ("192.0.2.1", "192.0.2.1", true),
+            ("2001:db8::1/128", "2001:db8::1", true),
+            ("2001:db8::1/128", "2001:db8::2", false),
+            ("::/0", "2001:db8::1", true),
+            ("::/0", "192.0.2.1", false),
+            ("0.0.0.0/0", "::ffff:192.0.2.1", false),
+        ] {
+            assert_eq!(
+                source_address_matches(range.as_bytes(), Some(peer.parse().unwrap())),
+                Ok(expected)
+            );
+        }
     }
 
     #[test]

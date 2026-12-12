@@ -9,7 +9,7 @@
 //! [`ssh_cert::parse_certificate`] do the same a dozen times over, for the nonce,
 //! the certified key, each principal, each option, and the signature. The DER
 //! walkers behind [`ssh::to_legacy_ssh_wire`] and
-//! [`openssh_cert::x509_to_openssh_certificate`] do the same recursively.
+//! [`openssh_cert::sign_openssh_certificate_from_unvalidated_x509`] does the same recursively.
 //!
 //! So this file enumerates, for every parser in `neotales-x509` a caller can
 //! hand bytes to:
@@ -17,7 +17,7 @@
 //! | entry point | input | what a cut can break |
 //! |---|---|---|
 //! | [`ssh::to_legacy_ssh_wire`] | certificate DER | the recursive DER length walk |
-//! | [`openssh_cert::x509_to_openssh_certificate`] | certificate DER | the same walk, plus the ASN.1 times |
+//! | [`openssh_cert::sign_openssh_certificate_from_unvalidated_x509`] | certificate DER | the same walk, plus the ASN.1 times |
 //! | [`ssh::from_legacy_ssh_wire`] | legacy two-string blob | two SSH string lengths |
 //! | [`ssh::from_legacy_authorized_key`] | authorized-key line | base64, then the blob |
 //! | [`openssh_cert::parse_untrusted_embedded_key`] | OpenSSH v01 certificate | a dozen SSH string lengths |
@@ -274,7 +274,7 @@ fn every_truncation_of_a_certificate_is_a_typed_error() {
 }
 
 /// Every length of a real certificate, through
-/// [`openssh_cert::x509_to_openssh_certificate`].
+/// [`openssh_cert::sign_openssh_certificate_from_unvalidated_x509`].
 ///
 /// This is the second copy of the DER walk, in a different module, and it is
 /// worth sweeping separately: a fix to one copy would not be a fix to the
@@ -302,8 +302,12 @@ fn every_truncation_of_a_certificate_for_openssh_is_a_typed_error() {
         extensions: Vec::new(),
     };
 
-    let blob = openssh_cert::x509_to_openssh_certificate(&der, &request, &seed_range(0))
-        .expect("fixture conversion");
+    let blob = openssh_cert::sign_openssh_certificate_from_unvalidated_x509(
+        &der,
+        &request,
+        &seed_range(0),
+    )
+    .expect("fixture conversion");
     assert_eq!(
         openssh_cert::parse_untrusted_embedded_key(&blob)
             .expect("fixture parses")
@@ -314,8 +318,12 @@ fn every_truncation_of_a_certificate_for_openssh_is_a_typed_error() {
 
     for length in 0..der.len() {
         assert_eq!(
-            openssh_cert::x509_to_openssh_certificate(&der[..length], &request, &seed_range(0))
-                .map(|_| ()),
+            openssh_cert::sign_openssh_certificate_from_unvalidated_x509(
+                &der[..length],
+                &request,
+                &seed_range(0)
+            )
+            .map(|_| ()),
             Err(OpenSshCertError::InvalidCertificate),
             "DER length {length} should be rejected before any time is read"
         );

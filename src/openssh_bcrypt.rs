@@ -25,6 +25,9 @@ const ENCRYPT_ITERATIONS: usize = 64;
 /// Default round budget for key derivation or untrusted imports.
 pub const DEFAULT_MAX_ROUNDS: u32 = 4_096;
 
+/// Default total work budget, in bcrypt blocks (`rounds × ceil(output_len / 32)`).
+pub const DEFAULT_MAX_BLOCKS: u64 = 8_192;
+
 /// Hard ceiling for an explicitly configured round budget.
 pub const MAX_ROUNDS: u32 = 1_048_576;
 
@@ -52,6 +55,8 @@ pub enum OpenSshBcryptError {
     InvalidRounds,
     /// The round count exceeds the configured budget.
     RoundsExceedLimit,
+    /// The total number of bcrypt blocks exceeds the configured budget.
+    BlocksExceedLimit,
     /// The salt was empty or exceeded 1,048,576 bytes.
     InvalidSalt,
     /// The requested output was empty or exceeded 1,024 bytes.
@@ -69,6 +74,9 @@ impl std::fmt::Display for OpenSshBcryptError {
             Self::RoundsExceedLimit => {
                 "OpenSSH bcrypt KDF rounds exceed the configured work budget"
             }
+            Self::BlocksExceedLimit => {
+                "OpenSSH bcrypt KDF blocks exceed the configured work budget"
+            }
             Self::InvalidSalt => "OpenSSH bcrypt KDF salt must be between 1 and 1,048,576 bytes",
             Self::InvalidOutputLength => {
                 "OpenSSH bcrypt KDF output must be between 1 and 1,024 bytes"
@@ -80,8 +88,9 @@ impl std::fmt::Display for OpenSshBcryptError {
 
 impl std::error::Error for OpenSshBcryptError {}
 
-/// Derives a zeroizing key with OpenSSH's `bcrypt_pbkdf` and [`DEFAULT_MAX_ROUNDS`].
+/// Derives a zeroizing key with OpenSSH's `bcrypt_pbkdf` and the default budgets.
 ///
+/// This enforces [`DEFAULT_MAX_ROUNDS`] and [`DEFAULT_MAX_BLOCKS`].
 /// The password and salt are hashed with `SHA-512`, and their hashes drive the
 /// bcrypt key schedule. This is not compatible with the `$2a$` password-hash
 /// format implemented by password-hashing libraries.
@@ -100,7 +109,7 @@ impl std::error::Error for OpenSshBcryptError {}
 /// ```
 /// # Errors
 ///
-/// Returns [`OpenSshBcryptError`] for invalid inputs or rounds above the default budget.
+/// Returns [`OpenSshBcryptError`] for invalid inputs or work above either budget.
 pub fn derive_key(
     password: &[u8],
     salt: &[u8],
@@ -110,10 +119,12 @@ pub fn derive_key(
     derive_key_with_max_rounds(password, salt, rounds, DEFAULT_MAX_ROUNDS, output_len)
 }
 
-/// Derives a zeroizing key using an explicit round budget, for example for a trusted offline import.
+/// Derives a zeroizing key using an explicit round budget and [`DEFAULT_MAX_BLOCKS`].
+///
+/// Use [`derive_key_with_limits`] to change the total work budget.
 ///
 /// # Errors
-/// Returns [`OpenSshBcryptError`] for invalid inputs or rounds above `max_rounds`.
+/// Returns [`OpenSshBcryptError`] for invalid inputs or work above either budget.
 pub fn derive_key_with_max_rounds(
     passphrase: &[u8],
     salt: &[u8],
@@ -121,7 +132,33 @@ pub fn derive_key_with_max_rounds(
     max_rounds: u32,
     output_len: usize,
 ) -> Result<Zeroizing<Vec<u8>>, OpenSshBcryptError> {
-    validate_inputs(passphrase, salt, rounds, max_rounds, output_len)?;
+    derive_key_with_limits(
+        passphrase,
+        salt,
+        rounds,
+        max_rounds,
+        DEFAULT_MAX_BLOCKS,
+        output_len,
+    )
+}
+
+/// Derives a zeroizing key with explicit round and total block budgets.
+///
+/// The total work is `rounds × ceil(output_len / 32)`. A zero block budget
+/// refuses all work. Raise the default budgets only for trusted offline input;
+/// for untrusted imports, bound worker concurrency as well as per-call work.
+///
+/// # Errors
+/// Returns [`OpenSshBcryptError`] for invalid inputs or work above either budget.
+pub fn derive_key_with_limits(
+    passphrase: &[u8],
+    salt: &[u8],
+    rounds: u32,
+    max_rounds: u32,
+    max_blocks: u64,
+    output_len: usize,
+) -> Result<Zeroizing<Vec<u8>>, OpenSshBcryptError> {
+    validate_inputs(passphrase, salt, rounds, max_rounds, max_blocks, output_len)?;
     let mut key = Zeroizing::new(vec![0; output_len]);
     bcrypt_pbkdf(passphrase, salt, rounds, &mut key);
     Ok(key)
@@ -129,10 +166,10 @@ pub fn derive_key_with_max_rounds(
 
 /// Derives a key directly into the caller's buffer using an explicit round budget.
 ///
-/// The caller is responsible for wiping `output` after use.
+/// Also enforces [`DEFAULT_MAX_BLOCKS`]. The caller must wipe `output` after use.
 ///
 /// # Errors
-/// Returns [`OpenSshBcryptError`] for invalid inputs or rounds above `max_rounds`.
+/// Returns [`OpenSshBcryptError`] for invalid inputs or work above either budget.
 /// On error, `output` is not modified.
 pub fn derive_key_into(
     passphrase: &[u8],
@@ -141,7 +178,14 @@ pub fn derive_key_into(
     max_rounds: u32,
     output: &mut [u8],
 ) -> Result<(), OpenSshBcryptError> {
-    validate_inputs(passphrase, salt, rounds, max_rounds, output.len())?;
+    validate_inputs(
+        passphrase,
+        salt,
+        rounds,
+        max_rounds,
+        DEFAULT_MAX_BLOCKS,
+        output.len(),
+    )?;
     bcrypt_pbkdf(passphrase, salt, rounds, output);
     Ok(())
 }
@@ -151,6 +195,7 @@ fn validate_inputs(
     salt: &[u8],
     rounds: u32,
     max_rounds: u32,
+    max_blocks: u64,
     output_len: usize,
 ) -> Result<(), OpenSshBcryptError> {
     if !(1..=MAX_ROUNDS).contains(&rounds) || !(1..=MAX_ROUNDS).contains(&max_rounds) {
@@ -170,6 +215,11 @@ fn validate_inputs(
     }
     if output_len == 0 || output_len > MAX_OUTPUT_BYTES {
         return Err(OpenSshBcryptError::InvalidOutputLength);
+    }
+    let blocks = u64::try_from(output_len.div_ceil(BLOCK_SIZE))
+        .map_err(|_| OpenSshBcryptError::InvalidOutputLength)?;
+    if u64::from(rounds) * blocks > max_blocks {
+        return Err(OpenSshBcryptError::BlocksExceedLimit);
     }
 
     Ok(())
@@ -282,8 +332,8 @@ fn write_u32_be(bytes: &mut [u8], word: u32) {
 #[cfg(test)]
 mod tests {
     use super::{
-        DEFAULT_MAX_ROUNDS, MAX_ROUNDS, OpenSshBcryptError, derive_key, derive_key_into,
-        derive_key_with_max_rounds,
+        DEFAULT_MAX_BLOCKS, DEFAULT_MAX_ROUNDS, MAX_ROUNDS, OpenSshBcryptError, derive_key,
+        derive_key_into, derive_key_with_limits, derive_key_with_max_rounds, validate_inputs,
     };
 
     #[test]
@@ -346,7 +396,7 @@ mod tests {
         // Check that an explicit higher budget passes validation without making
         // the debug suite run thousands of bcrypt rounds.
         assert_eq!(
-            super::validate_inputs(b"password", b"salt", rounds, rounds, 1),
+            validate_inputs(b"password", b"salt", rounds, rounds, DEFAULT_MAX_BLOCKS, 1),
             Ok(())
         );
         let mut output = [0xa5; 17];
@@ -359,6 +409,30 @@ mod tests {
             derive_key_into(b"password", b"", 1, 1, &mut output),
             Err(OpenSshBcryptError::InvalidSalt)
         );
+    }
+
+    #[test]
+    fn bounds_total_bcrypt_work_by_output_stride() {
+        // Check the exact default boundaries without doing thousands of hashes.
+        for (rounds, len) in [(4_096, 48), (256, 1024)] {
+            assert_eq!(
+                validate_inputs(b"password", b"salt", rounds, 4_096, 8_192, len),
+                Ok(())
+            );
+        }
+        assert_eq!(
+            derive_key(b"password", b"salt", 257, 1024),
+            Err(OpenSshBcryptError::BlocksExceedLimit)
+        );
+        assert_eq!(
+            derive_key_with_max_rounds(b"password", b"salt", 4_097, 4_097, 48),
+            Err(OpenSshBcryptError::BlocksExceedLimit)
+        );
+        assert_eq!(
+            derive_key_with_limits(b"password", b"salt", 2, 2, 3, 33),
+            Err(OpenSshBcryptError::BlocksExceedLimit)
+        );
+        assert!(derive_key_with_limits(b"password", b"salt", 2, 2, 4, 33).is_ok());
     }
 
     fn decode_hex(value: &str) -> Vec<u8> {

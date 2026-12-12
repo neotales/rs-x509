@@ -14,6 +14,8 @@ const ORG: &str = "2.5.4.10";
 const OU: &str = "2.5.4.11";
 const SERIAL: &str = "2.5.4.5";
 const DC: &str = "0.9.2342.19200300.100.1.25";
+const MAX_DN_RDNS: usize = 64;
+const MAX_DN_ATTRS: usize = 64;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Encoding {
@@ -53,6 +55,9 @@ impl DistinguishedName {
     /// # Errors
     /// Rejects empty or malformed fields, unsupported values, and noncanonical OIDs.
     pub fn parse(input: &str) -> Result<Self, BuilderError> {
+        if input.len() > wire::MAX_DOCUMENT_BYTES {
+            return Err(BuilderError::LimitExceeded);
+        }
         let mut dn = Self::new();
         let mut part = String::new();
         let mut escaped = false;
@@ -79,6 +84,9 @@ impl DistinguishedName {
     }
 
     fn push_part(&mut self, part: &str) -> Result<(), BuilderError> {
+        if self.rdns.len() == MAX_DN_RDNS {
+            return Err(BuilderError::LimitExceeded);
+        }
         let (key, value) = part
             .split_once('=')
             .ok_or(BuilderError::InvalidDistinguishedName)?;
@@ -186,6 +194,21 @@ impl DistinguishedName {
     }
 
     #[cfg(feature = "pki")]
+    pub(super) fn payload_len(&self) -> Result<usize, BuilderError> {
+        if self.rdns.len() > MAX_DN_RDNS
+            || self.rdns.iter().map(Vec::len).sum::<usize>() > MAX_DN_ATTRS
+        {
+            return Err(BuilderError::LimitExceeded);
+        }
+        wire::check_output_budget(
+            self.rdns
+                .iter()
+                .flatten()
+                .flat_map(|attr| [attr.value.len(), attr.oid.len()]),
+        )
+    }
+
+    #[cfg(feature = "pki")]
     pub(super) fn encode(&self) -> Result<Vec<u8>, BuilderError> {
         let mut content = Vec::new();
         for rdn in &self.rdns {
@@ -243,6 +266,7 @@ impl Attribute {
 
 fn decode(der: &[u8]) -> Result<DistinguishedName, DerError> {
     let mut name = wire::unwrapped(der, 16, true)?;
+    validate(name)?;
     let mut dn = DistinguishedName::new();
     while !name.is_empty() {
         let mut rdn = wire::take(&mut name, 0, 17, true)?.content;
@@ -271,18 +295,27 @@ fn decode(der: &[u8]) -> Result<DistinguishedName, DerError> {
 }
 
 pub(super) fn validate(mut name: &[u8]) -> Result<(), DerError> {
+    let mut rdns = MAX_DN_RDNS;
+    let mut attrs = MAX_DN_ATTRS;
     while !name.is_empty() {
-        validate_rdn(wire::take(&mut name, 0, 17, true)?.content)?;
+        wire::charge_object(&mut rdns)?;
+        validate_rdn_with_budget(wire::take(&mut name, 0, 17, true)?.content, &mut attrs)?;
     }
     Ok(())
 }
 
-pub(super) fn validate_rdn(mut rdn: &[u8]) -> Result<(), DerError> {
+pub(super) fn validate_rdn(rdn: &[u8]) -> Result<(), DerError> {
+    let mut attrs = MAX_DN_ATTRS;
+    validate_rdn_with_budget(rdn, &mut attrs)
+}
+
+fn validate_rdn_with_budget(mut rdn: &[u8], attrs: &mut usize) -> Result<(), DerError> {
     if rdn.is_empty() {
         return Err(DerError);
     }
     let mut previous = None;
     while !rdn.is_empty() {
+        wire::charge_object(attrs)?;
         let before = rdn;
         read_attribute(&mut rdn)?;
         let encoded = &before[..before.len() - rdn.len()];
