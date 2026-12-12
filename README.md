@@ -1,7 +1,6 @@
 # neotales-x509
 
-Issue and inspect X.509 certificates, create a CSR (certificate signing request),
-and convert certificates and keys for SSH.
+Issue and inspect classical and RFC 9881 post-quantum ML-DSA X.509 certificates and PKCS#10 CSRs, read and write strict PEM, and convert X.509 and SSH formats.
 
 [![Neotales](https://github.com/neotales/brand/raw/main/assets/logo.png)](https://github.com/neotales/rs-x509)
 
@@ -15,155 +14,81 @@ By [x0craft](https://github.com/x0craft).
 cargo add neotales-x509
 ```
 
-The default features are `pki` and `pem`. For inspection without issuance, use
-`--no-default-features --features inspect,pem` when adding the crate. The
-issuance samples also need `cargo add time`. SSH support is opt-in.
+The defaults are `pki`, `pem`, and `pqc`. For classical-only issuance, add
+`--no-default-features --features pki,pem` to the command. For inspection without
+issuance, use `--no-default-features --features inspect,pem`. Add `pqc` to
+inspect and verify ML-DSA certificates and CSRs without key generation.
+Run `cargo add time` for the samples.
+
+SSH support is opt-in. Use `openssh-cert` for OpenSSH v01 verification and
+`ssh-mldsa` for ML-DSA and the composite schemes `mldsa44-ed25519` and
+`mldsa87-p384`. Use `ssh-x509` for RFC 6187 records, `ssh-keypair` for
+key-pair conversion, or `openssh-bcrypt` for the bcrypt KDF.
 
 ## What you can do
 
-**🔐 Issue a private PKI.** Keep each private key with its owner. The bundle
-contains public certificates in leaf-first order.
+**⚛️ Issue post-quantum ML-DSA certificates (RFC 9881).** This CA uses
+ML-DSA-65 to sign a certificate for an ML-DSA-44 TLS server key.
 
 ```rust
 use neotales_x509::{
-    CertificateBuilder, CertificateChain, DistinguishedName, Issuer, PrivateKey,
-    SubjectAltName, Validity,
+	CertificateBuilder, DistinguishedName, Issuer, PrivateKey, SubjectAltName, Validity,
 };
 use time::Duration;
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let validity = Validity::from_now(Duration::days(30))?;
-    let ca_key = PrivateKey::generate_ed25519()?;
-    let ca_name = DistinguishedName::new().common_name("Example Root");
-    let root = CertificateBuilder::root_ca(ca_name, validity).self_sign(&ca_key)?;
-    let issuer = Issuer::new(root.clone(), ca_key)?;
+fn main() -> Result<(), neotales_x509::BuilderError> {
+	let validity = Validity::from_now(Duration::days(30))?;
+	let ca_key = PrivateKey::generate_mldsa65()?;
+	let ca_name = DistinguishedName::new().common_name("Example PQ CA");
+	let ca = CertificateBuilder::root_ca(ca_name, validity).self_sign(&ca_key)?;
+	let issuer = Issuer::new(ca, ca_key)?;
 
-    let key = PrivateKey::generate_p256()?;
-    let profile = CertificateBuilder::tls_server(
-        DistinguishedName::new().common_name("service.example"),
-        [SubjectAltName::Dns("service.example".into())],
-        validity,
-    );
-    let leaf = issuer.issue(&profile, &key.public_key())?;
-    leaf.verify_signature_with(&issuer.public_key())?; // One signature, not path validation.
-    let chain = CertificateChain::new(vec![leaf, root])?;
-    assert_eq!(chain.after_leaf().len(), 1); // The tail can include a root.
-    println!("{}", chain.to_pem()?);
-    Ok(())
+	let leaf_key = PrivateKey::generate_mldsa44()?;
+	let profile = CertificateBuilder::tls_server(
+		DistinguishedName::new().common_name("pq.example"),
+		[SubjectAltName::Dns("pq.example".into())],
+		validity,
+	);
+	let leaf = issuer.issue(&profile, &leaf_key.public_key())?;
+	leaf.verify_signature_with(&issuer.public_key())?; // One signature, not path validation.
+	Ok(())
 }
 ```
 
-See [the hierarchy example](examples/pki_hierarchy.rs) for an intermediate CA
-and client issuance.
+Certificates, CSRs, and PKCS#8 keys support ML-DSA-44, ML-DSA-65, and
+ML-DSA-87 and interoperate with OpenSSL 4+. See the [PQ hierarchy example](examples/pqc_pki.rs).
+The `oids` module also exports RFC 9935 OIDs and DER algorithm identifiers for
+ML-KEM-512, ML-KEM-768, and ML-KEM-1024. ML-KEM is for key encapsulation.
 
-**📝 Enroll with a certificate authority.** The requester sends only the CSR
-PEM, for example to step-ca or Vault, and keeps the private key. Persist the
-key in protected local storage before exiting the requester process.
+**Enroll with a certificate authority.** Send the CSR PEM and keep the
+private key. The CA verifies possession of the key and approves the subject
+and SAN independently.
 
 ```rust
-use neotales_x509::{
-    BuilderError, Certificate, CertificateBuilder, CertificateRequest, DistinguishedName,
-    Issuer, PrivateKey, RequestBuilder, SubjectAltName, Validity,
-};
-use time::Duration;
+use neotales_x509::{CertificateRequest, DistinguishedName, KeyAlgorithm, RequestBuilder};
 
-fn create_submission(host: &str) -> Result<(PrivateKey, String), BuilderError> {
-    let key = PrivateKey::generate_p256()?;
-    let request = RequestBuilder::new(DistinguishedName::new().common_name(host))
-        .add_san(SubjectAltName::Dns(host.into()))
-        .sign(&key)?;
-    Ok((key, request.to_pem()?))
-}
-
-fn issue_submission(
-    issuer: &Issuer,
-    incoming_csr_pem: &str,
-    approved: CertificateBuilder,
-) -> Result<Certificate, BuilderError> {
-    let verified = CertificateRequest::from_pem(incoming_csr_pem)?.verify_signature()?;
-    // Proof of possession does not authorize a name. Approve the subject and
-    // SAN independently; never copy them from the request into `approved`.
-    issuer.issue_request(&verified, &approved)
-}
-
-fn main() -> Result<(), BuilderError> {
-    let (local_key, csr_pem) = create_submission("service.example")?;
-    // Only the PEM crosses the enrollment boundary.
-
-    let validity = Validity::from_now(Duration::days(30))?;
-    let ca_key = PrivateKey::generate_ed25519()?;
-    let ca_name = DistinguishedName::new().common_name("Enrollment CA");
-    let ca = CertificateBuilder::root_ca(ca_name, validity).self_sign(&ca_key)?;
-    let issuer = Issuer::new(ca, ca_key)?;
-    let approved = CertificateBuilder::tls_server(
-        DistinguishedName::new().common_name("service.example"),
-        [SubjectAltName::Dns("service.example".into())],
-        validity,
-    );
-    let certificate = issue_submission(&issuer, &csr_pem, approved)?;
-    assert!(certificate.public_key()?.same_key(&local_key.public_key()));
-    Ok(())
+fn main() -> Result<(), neotales_x509::BuilderError> {
+	let (request, key) = RequestBuilder::new(DistinguishedName::new().common_name("client.example"))
+		.generate_and_sign(KeyAlgorithm::EcdsaP256)?;
+	let submission = request.to_pem()?;
+	let verified = CertificateRequest::from_pem(&submission)?.verify_signature()?;
+	assert!(verified.public_key().same_key(&key.public_key()));
+	Ok(())
 }
 ```
 
-See also [the in-process CSR example](examples/csr_and_issue.rs).
+See [CSR issuance](examples/csr_and_issue.rs) for `Issuer::issue_request`
+and the [classical hierarchy](examples/pki_hierarchy.rs) for a leaf-first PEM bundle.
 
-**📄 Inspect certificates and encode strict PEM.** Pass the contents of a
-`CERTIFICATE` PEM file. `decode_der` checks structural DER; `encode` does not.
-
-```rust
-use neotales_x509::{Certificate, pem};
-
-fn inspect_certificate(input: &str) -> Result<(), Box<dyn std::error::Error>> {
-    let cert = Certificate::from_pem(input)?;
-    println!("{:?}", cert.subject()?);
-    let block = pem::encode("CERTIFICATE", cert.as_der())?;
-    let der = pem::decode_der(&block, "CERTIFICATE")?;
-    let bundle = pem::encode_bundle("CERTIFICATE", [der.as_slice()])?;
-    let decoded = pem::decode_der_bundle(&bundle, "CERTIFICATE")?;
-    assert_eq!(decoded[0], der);
-    Ok(())
-}
-# fn main() -> Result<(), Box<dyn std::error::Error>> {
-#     use neotales_x509::{CertificateBuilder, DistinguishedName, PrivateKey, Validity};
-#     let validity = Validity::from_now(time::Duration::days(1))?;
-#     let key = PrivateKey::generate_ed25519()?;
-#     let name = DistinguishedName::new().common_name("Example");
-#     let cert = CertificateBuilder::root_ca(name, validity).self_sign(&key)?;
-#     inspect_certificate(&cert.to_pem()?)
-# }
-```
-
-**🔑 Encode an RFC 6187 authorized-key record.** Enable `ssh-x509` and pass
-the bytes of a DER certificate. A P-256 leaf produces a line of the form
-`x509v3-ecdsa-sha2-nistp256 <base64>`. Ordinary OpenSSH does not implement RFC 6187.
-
-```rust
-use neotales_x509::ssh::{Rfc6187Chain, SshX509Error, to_rfc6187_authorized_key};
-
-fn authorized_key(certificate_der: Vec<u8>) -> Result<String, SshX509Error> {
-    let chain = Rfc6187Chain::from_certificates(vec![certificate_der])?;
-    to_rfc6187_authorized_key(&chain)
-}
-# fn main() -> Result<(), Box<dyn std::error::Error>> {
-#     use neotales_x509::{CertificateBuilder, DistinguishedName, PrivateKey, Validity};
-#     let validity = Validity::from_now(time::Duration::days(1))?;
-#     let key = PrivateKey::generate_p256()?;
-#     let name = DistinguishedName::new().common_name("Example");
-#     let cert = CertificateBuilder::new(name, validity).self_sign(&key)?;
-#     let line = authorized_key(cert.into_der())?;
-#     assert!(line.starts_with("x509v3-ecdsa-sha2-nistp256 "));
-#     Ok(())
-# }
-```
+**Inspect certificates or convert them for SSH.** Read subjects, SANs, and
+extensions with `Certificate::from_pem`. For RFC 6187, run the
+[authorized-key example](examples/der_to_authorized_key.rs):
 
 ```sh
 cargo run --features ssh-x509 --example der_to_authorized_key -- leaf.der
 ```
 
-Use `openssh-cert` for OpenSSH v01 verification instead. Add `inspect` for the
-bridge to X.509; `ssh-mldsa` enables ML-DSA verification. SSH key-pair import and
-the bcrypt KDF are available via `ssh-keypair` and `openssh-bcrypt`, respectively.
+Ordinary OpenSSH does not consume RFC 6187 records.
 
 ## Licence
 

@@ -93,6 +93,10 @@ impl KeyUsage {
         let encipherment = Self::KEY_ENCIPHERMENT | Self::DATA_ENCIPHERMENT;
         let forbidden = match algorithm {
             KeyAlgorithm::Ed25519 => agreement | encipherment,
+            #[cfg(feature = "pqc")]
+            KeyAlgorithm::MlDsa44 | KeyAlgorithm::MlDsa65 | KeyAlgorithm::MlDsa87 => {
+                agreement | encipherment
+            }
             KeyAlgorithm::Rsa { .. } => agreement,
             KeyAlgorithm::EcdsaP256 | KeyAlgorithm::EcdsaP384 | KeyAlgorithm::EcdsaP521 => {
                 encipherment

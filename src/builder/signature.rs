@@ -1,6 +1,9 @@
-use super::{BuilderError, wire};
+#[cfg(feature = "pqc")]
+use super::mldsa::Variant;
+use super::wire;
 use crate::der::{
-    DerTlv, ED25519_OID, SHA256_OID, SHA384_OID, SHA512_OID, has_tag, parse_algorithm_identifier,
+    DerError, DerTlv, ED25519_OID, SHA256_OID, SHA384_OID, SHA512_OID, has_tag,
+    parse_algorithm_identifier,
 };
 #[cfg(feature = "pki")]
 use crate::der::{write_constructed, write_integer_unsigned, write_oid, write_sequence, write_tlv};
@@ -23,6 +26,15 @@ const MGF1: &[u8] = b"\x2a\x86\x48\x86\xf7\x0d\x01\x01\x08";
 pub enum SignatureScheme {
     /// Pure Ed25519, without a prehash or algorithm parameters.
     Ed25519,
+    /// Pure ML-DSA-44 with an empty context and absent algorithm parameters.
+    #[cfg(feature = "pqc")]
+    MlDsa44,
+    /// Pure ML-DSA-65 with an empty context and absent algorithm parameters.
+    #[cfg(feature = "pqc")]
+    MlDsa65,
+    /// Pure ML-DSA-87 with an empty context and absent algorithm parameters.
+    #[cfg(feature = "pqc")]
+    MlDsa87,
     /// ECDSA with SHA-256.
     EcdsaSha256,
     /// ECDSA with SHA-384.
@@ -53,6 +65,8 @@ pub(super) enum Hash {
 #[derive(Clone, Copy)]
 pub(super) enum Kind {
     Ed25519,
+    #[cfg(feature = "pqc")]
+    MlDsa(Variant),
     Ecdsa(Hash),
     RsaPkcs1(Hash),
     RsaPss(Hash),
@@ -63,6 +77,12 @@ impl SignatureScheme {
         use Hash::{Sha256, Sha384, Sha512};
         match self {
             Self::Ed25519 => Kind::Ed25519,
+            #[cfg(feature = "pqc")]
+            Self::MlDsa44 => Kind::MlDsa(Variant::MlDsa44),
+            #[cfg(feature = "pqc")]
+            Self::MlDsa65 => Kind::MlDsa(Variant::MlDsa65),
+            #[cfg(feature = "pqc")]
+            Self::MlDsa87 => Kind::MlDsa(Variant::MlDsa87),
             Self::EcdsaSha256 => Kind::Ecdsa(Sha256),
             Self::EcdsaSha384 => Kind::Ecdsa(Sha384),
             Self::EcdsaSha512 => Kind::Ecdsa(Sha512),
@@ -79,6 +99,12 @@ impl SignatureScheme {
     const fn oid(self) -> &'static [u8] {
         match self {
             Self::Ed25519 => ED25519_OID,
+            #[cfg(feature = "pqc")]
+            Self::MlDsa44 => Variant::MlDsa44.oid(),
+            #[cfg(feature = "pqc")]
+            Self::MlDsa65 => Variant::MlDsa65.oid(),
+            #[cfg(feature = "pqc")]
+            Self::MlDsa87 => Variant::MlDsa87.oid(),
             Self::EcdsaSha256 => ECDSA_256,
             Self::EcdsaSha384 => ECDSA_384,
             Self::EcdsaSha512 => ECDSA_512,
@@ -107,25 +133,35 @@ impl SignatureScheme {
                     write_constructed(out, 0xa2, |out| write_integer_unsigned(out, &[hash.len()]));
                 }),
                 Kind::Ed25519 | Kind::Ecdsa(_) => {}
+                #[cfg(feature = "pqc")]
+                Kind::MlDsa(_) => {}
             }
         });
         der
     }
 
-    pub(super) fn parse(algorithm: DerTlv<'_>) -> Result<Self, BuilderError> {
-        let (oid, params) = parse_algorithm_identifier(algorithm)
-            .map_err(|()| BuilderError::UnsupportedAlgorithm)?;
-        match oid {
-            ED25519_OID if params.is_none() => Ok(Self::Ed25519),
-            ECDSA_256 if params.is_none() => Ok(Self::EcdsaSha256),
-            ECDSA_384 if params.is_none() => Ok(Self::EcdsaSha384),
-            ECDSA_512 if params.is_none() => Ok(Self::EcdsaSha512),
-            RSA_256 if null_or_absent(params) => Ok(Self::RsaPkcs1Sha256),
-            RSA_384 if null_or_absent(params) => Ok(Self::RsaPkcs1Sha384),
-            RSA_512 if null_or_absent(params) => Ok(Self::RsaPkcs1Sha512),
-            PSS => parse_pss(params).ok_or(BuilderError::UnsupportedAlgorithm),
-            _ => Err(BuilderError::UnsupportedAlgorithm),
+    pub(super) fn inspect(algorithm: DerTlv<'_>) -> Result<(&[u8], Option<Self>), DerError> {
+        let (oid, params) = parse_algorithm_identifier(algorithm).map_err(|()| DerError)?;
+        #[cfg(feature = "pqc")]
+        if let Some(variant) = Variant::from_oid(oid) {
+            return if params.is_none() {
+                Ok((oid, Some(variant.scheme())))
+            } else {
+                Err(DerError)
+            };
         }
+        let scheme = match oid {
+            ED25519_OID if params.is_none() => Some(Self::Ed25519),
+            ECDSA_256 if params.is_none() => Some(Self::EcdsaSha256),
+            ECDSA_384 if params.is_none() => Some(Self::EcdsaSha384),
+            ECDSA_512 if params.is_none() => Some(Self::EcdsaSha512),
+            RSA_256 if null_or_absent(params) => Some(Self::RsaPkcs1Sha256),
+            RSA_384 if null_or_absent(params) => Some(Self::RsaPkcs1Sha384),
+            RSA_512 if null_or_absent(params) => Some(Self::RsaPkcs1Sha512),
+            PSS => parse_pss(params),
+            _ => None,
+        };
+        Ok((oid, scheme))
     }
 }
 

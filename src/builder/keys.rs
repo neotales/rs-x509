@@ -1,5 +1,7 @@
 use std::{fmt, sync::Arc};
 
+#[cfg(feature = "pqc")]
+use ml_dsa::{MlDsa44, MlDsa65, MlDsa87, VerifyingKey};
 #[cfg(feature = "pki")]
 use p256::elliptic_curve::rand_core::{TryCryptoRng, TryRng};
 #[cfg(feature = "pki")]
@@ -14,6 +16,10 @@ use subtle::ConstantTimeEq as _;
 #[cfg(feature = "pki")]
 use zeroize::{ZeroizeOnDrop, Zeroizing};
 
+#[cfg(all(feature = "pki", feature = "pqc"))]
+use super::mldsa::MldsaPrivate;
+#[cfg(feature = "pqc")]
+use super::mldsa::{self, Variant};
 use super::{
     BuilderError, SignatureScheme,
     signature::{Hash, Kind, null_or_absent},
@@ -42,6 +48,15 @@ const MAX_RSA_BITS: usize = 16_384;
 pub enum KeyAlgorithm {
     /// Ed25519.
     Ed25519,
+    /// RFC 9881 ML-DSA-44.
+    #[cfg(feature = "pqc")]
+    MlDsa44,
+    /// RFC 9881 ML-DSA-65.
+    #[cfg(feature = "pqc")]
+    MlDsa65,
+    /// RFC 9881 ML-DSA-87.
+    #[cfg(feature = "pqc")]
+    MlDsa87,
     /// NIST P-256.
     EcdsaP256,
     /// NIST P-384.
@@ -86,6 +101,12 @@ impl TryCryptoRng for OsRng {}
 #[derive(ZeroizeOnDrop)]
 pub(crate) enum PrivateMaterial {
     Ed25519(ed25519_dalek::SigningKey),
+    #[cfg(feature = "pqc")]
+    MlDsa44(MldsaPrivate<MlDsa44>),
+    #[cfg(feature = "pqc")]
+    MlDsa65(MldsaPrivate<MlDsa65>),
+    #[cfg(feature = "pqc")]
+    MlDsa87(MldsaPrivate<MlDsa87>),
     P256(p256::ecdsa::SigningKey),
     P384(p384::ecdsa::SigningKey),
     P521(p521::ecdsa::SigningKey),
@@ -95,7 +116,7 @@ pub(crate) enum PrivateMaterial {
 #[cfg(feature = "pki")]
 /// Caller-owned signing key. Crate-owned secret buffers are wiped on drop.
 ///
-/// The underlying RSA, ECDSA, and nonce-generation backends can leave secret
+/// The underlying cryptographic backends can leave secret
 /// arithmetic or nonce state in stack or heap buffers outside this crate's control.
 ///
 /// It is not cloneable or comparable. Unencrypted PKCS#8 export is explicit;
@@ -123,6 +144,12 @@ impl PrivateKey {
     pub fn generate(algorithm: KeyAlgorithm) -> Result<Self, BuilderError> {
         match algorithm {
             KeyAlgorithm::Ed25519 => Self::generate_ed25519(),
+            #[cfg(feature = "pqc")]
+            KeyAlgorithm::MlDsa44 => Self::generate_mldsa44(),
+            #[cfg(feature = "pqc")]
+            KeyAlgorithm::MlDsa65 => Self::generate_mldsa65(),
+            #[cfg(feature = "pqc")]
+            KeyAlgorithm::MlDsa87 => Self::generate_mldsa87(),
             KeyAlgorithm::EcdsaP256 => Self::generate_p256(),
             KeyAlgorithm::EcdsaP384 => Self::generate_p384(),
             KeyAlgorithm::EcdsaP521 => Self::generate_p521(),
@@ -140,6 +167,33 @@ impl PrivateKey {
         Self::from_material(PrivateMaterial::Ed25519(
             ed25519_dalek::SigningKey::from_bytes(&seed),
         ))
+    }
+
+    /// Generates an ML-DSA-44 key with system randomness.
+    ///
+    /// # Errors
+    /// Returns [`BuilderError::Entropy`] if system randomness fails.
+    #[cfg(feature = "pqc")]
+    pub fn generate_mldsa44() -> Result<Self, BuilderError> {
+        Self::from_material(PrivateMaterial::MlDsa44(MldsaPrivate::generate()?))
+    }
+
+    /// Generates an ML-DSA-65 key with system randomness.
+    ///
+    /// # Errors
+    /// Returns [`BuilderError::Entropy`] if system randomness fails.
+    #[cfg(feature = "pqc")]
+    pub fn generate_mldsa65() -> Result<Self, BuilderError> {
+        Self::from_material(PrivateMaterial::MlDsa65(MldsaPrivate::generate()?))
+    }
+
+    /// Generates an ML-DSA-87 key with system randomness.
+    ///
+    /// # Errors
+    /// Returns [`BuilderError::Entropy`] if system randomness fails.
+    #[cfg(feature = "pqc")]
+    pub fn generate_mldsa87() -> Result<Self, BuilderError> {
+        Self::from_material(PrivateMaterial::MlDsa87(MldsaPrivate::generate()?))
     }
 
     /// Generates a NIST P-256 key with system randomness.
@@ -218,6 +272,9 @@ impl PrivateKey {
     /// 2048–16384-bit modulus. Import checks component bounds and CRT consistency
     /// but is not a primality certificate for the supplied factors.
     ///
+    /// With `pqc`, imports the RFC 9881 seed-only, expanded-only, and
+    /// combined formats. In the combined format the two forms must agree.
+    ///
     /// # Errors
     /// Rejects malformed, inconsistent, unsupported, or out-of-policy keys.
     pub fn from_pkcs8_der(der: &[u8]) -> Result<Self, BuilderError> {
@@ -231,6 +288,25 @@ impl PrivateKey {
                 return Err(BuilderError::InvalidKey);
             }
             return import_ed25519(version.content, fields);
+        }
+        #[cfg(feature = "pqc")]
+        if let Some(variant) = Variant::from_oid(oid) {
+            if params.is_some() {
+                return Err(BuilderError::InvalidKey);
+            }
+            let (private, public) = one_asymmetric_key_fields(version.content, fields)?;
+            let material = match variant {
+                Variant::MlDsa44 => PrivateMaterial::MlDsa44(MldsaPrivate::import(private)?),
+                Variant::MlDsa65 => PrivateMaterial::MlDsa65(MldsaPrivate::import(private)?),
+                Variant::MlDsa87 => PrivateMaterial::MlDsa87(MldsaPrivate::import(private)?),
+            };
+            let key = Self::from_material(material)?;
+            if let Some(public) = public
+                && !key.public.matches_payload(public)?
+            {
+                return Err(BuilderError::InvalidKey);
+            }
+            return Ok(key);
         }
         let info = PrivateKeyInfoRef::try_from(der).map_err(|_| BuilderError::InvalidKey)?;
         let mut inner_public = None;
@@ -298,6 +374,21 @@ impl PrivateKey {
                     material,
                 });
             }
+            #[cfg(feature = "pqc")]
+            PrivateMaterial::MlDsa44(key) => {
+                let public = mldsa_spki(key.public(), Variant::MlDsa44, PublicMaterial::MlDsa44);
+                return Ok(Self { material, public });
+            }
+            #[cfg(feature = "pqc")]
+            PrivateMaterial::MlDsa65(key) => {
+                let public = mldsa_spki(key.public(), Variant::MlDsa65, PublicMaterial::MlDsa65);
+                return Ok(Self { material, public });
+            }
+            #[cfg(feature = "pqc")]
+            PrivateMaterial::MlDsa87(key) => {
+                let public = mldsa_spki(key.public(), Variant::MlDsa87, PublicMaterial::MlDsa87);
+                return Ok(Self { material, public });
+            }
             PrivateMaterial::P256(key) => {
                 let public = key.verifying_key();
                 (PublicMaterial::P256(*public), public.to_public_key_der())
@@ -330,11 +421,18 @@ impl PrivateKey {
     }
 
     /// Returns the default scheme for the key: curve-appropriate ECDSA, pure
-    /// Ed25519, or RSA PKCS#1 v1.5 with SHA-256.
+    /// Ed25519, pure ML-DSA matching the key's parameter set, or RSA PKCS#1
+    /// v1.5 with SHA-256.
     #[must_use]
     pub fn default_signature_scheme(&self) -> SignatureScheme {
         match self.algorithm() {
             KeyAlgorithm::Ed25519 => SignatureScheme::Ed25519,
+            #[cfg(feature = "pqc")]
+            KeyAlgorithm::MlDsa44 => SignatureScheme::MlDsa44,
+            #[cfg(feature = "pqc")]
+            KeyAlgorithm::MlDsa65 => SignatureScheme::MlDsa65,
+            #[cfg(feature = "pqc")]
+            KeyAlgorithm::MlDsa87 => SignatureScheme::MlDsa87,
             KeyAlgorithm::EcdsaP256 => SignatureScheme::EcdsaSha256,
             KeyAlgorithm::EcdsaP384 => SignatureScheme::EcdsaSha384,
             KeyAlgorithm::EcdsaP521 => SignatureScheme::EcdsaSha512,
@@ -350,11 +448,20 @@ impl PrivateKey {
 
     /// Exports unencrypted PKCS#8 DER in a zeroizing buffer.
     ///
+    /// ML-DSA keys export in seed-only form when a seed is available, or
+    /// expanded-only form otherwise.
+    ///
     /// # Errors
     /// Returns [`BuilderError::Encoding`] if the backend cannot encode the key.
     pub fn to_pkcs8_der(&self) -> Result<Zeroizing<Vec<u8>>, BuilderError> {
         Ok(match &self.material {
             PrivateMaterial::Ed25519(key) => export_ed25519(key),
+            #[cfg(feature = "pqc")]
+            PrivateMaterial::MlDsa44(key) => key.export(Variant::MlDsa44),
+            #[cfg(feature = "pqc")]
+            PrivateMaterial::MlDsa65(key) => key.export(Variant::MlDsa65),
+            #[cfg(feature = "pqc")]
+            PrivateMaterial::MlDsa87(key) => key.export(Variant::MlDsa87),
             PrivateMaterial::P256(key) => export_ec(
                 P256_CURVE_OID,
                 &Zeroizing::new(key.to_bytes()),
@@ -388,6 +495,12 @@ impl PrivateKey {
     pub(super) fn max_signature_len(&self) -> usize {
         match self.algorithm() {
             KeyAlgorithm::Ed25519 => 64,
+            #[cfg(feature = "pqc")]
+            KeyAlgorithm::MlDsa44 => 2420,
+            #[cfg(feature = "pqc")]
+            KeyAlgorithm::MlDsa65 => 3309,
+            #[cfg(feature = "pqc")]
+            KeyAlgorithm::MlDsa87 => 4627,
             // Maximum DER SEQUENCE of two positive scalar INTEGERs.
             KeyAlgorithm::EcdsaP256 => 72,
             KeyAlgorithm::EcdsaP384 => 104,
@@ -406,6 +519,12 @@ impl PrivateKey {
                 .try_sign(message)
                 .map(|sig| sig.to_bytes().to_vec())
                 .map_err(|_| BuilderError::SigningFailed),
+            #[cfg(feature = "pqc")]
+            (PrivateMaterial::MlDsa44(key), Kind::MlDsa(Variant::MlDsa44)) => key.sign(message),
+            #[cfg(feature = "pqc")]
+            (PrivateMaterial::MlDsa65(key), Kind::MlDsa(Variant::MlDsa65)) => key.sign(message),
+            #[cfg(feature = "pqc")]
+            (PrivateMaterial::MlDsa87(key), Kind::MlDsa(Variant::MlDsa87)) => key.sign(message),
             (PrivateMaterial::P256(key), Kind::Ecdsa(hash)) => {
                 hash.with_digest(message, |digest| {
                     let sig: p256::ecdsa::DerSignature = key
@@ -438,9 +557,15 @@ impl PrivateKey {
     }
 }
 
-#[derive(Eq, PartialEq)]
+#[derive(PartialEq)]
 enum PublicMaterial {
     Ed25519(ed25519_dalek::VerifyingKey),
+    #[cfg(feature = "pqc")]
+    MlDsa44(VerifyingKey<MlDsa44>),
+    #[cfg(feature = "pqc")]
+    MlDsa65(VerifyingKey<MlDsa65>),
+    #[cfg(feature = "pqc")]
+    MlDsa87(VerifyingKey<MlDsa87>),
     P256(p256::ecdsa::VerifyingKey),
     P384(p384::ecdsa::VerifyingKey),
     P521(p521::ecdsa::VerifyingKey),
@@ -488,7 +613,7 @@ impl PublicKey {
             PublicMaterial::P256(key) => key.to_sec1_point(true).as_bytes() == bytes,
             PublicMaterial::P384(key) => key.to_sec1_point(true).as_bytes() == bytes,
             PublicMaterial::P521(key) => key.to_sec1_point(true).as_bytes() == bytes,
-            PublicMaterial::Ed25519(_) | PublicMaterial::Rsa(_) => false,
+            _ => false,
         })
     }
 
@@ -501,6 +626,18 @@ impl PublicKey {
     /// Rejects invalid DER, unsupported algorithms, or invalid key components.
     pub fn from_spki_der(der: &[u8]) -> Result<Self, BuilderError> {
         let (oid, params, bits) = spki_fields(der)?;
+        #[cfg(feature = "pqc")]
+        if let Some(variant) = Variant::from_oid(oid) {
+            if params.is_some() {
+                return Err(BuilderError::InvalidKey);
+            }
+            let material = match variant {
+                Variant::MlDsa44 => PublicMaterial::MlDsa44(mldsa::decode_public(bits)?),
+                Variant::MlDsa65 => PublicMaterial::MlDsa65(mldsa::decode_public(bits)?),
+                Variant::MlDsa87 => PublicMaterial::MlDsa87(mldsa::decode_public(bits)?),
+            };
+            return Ok(Self::with_bits(material, der.to_vec(), bits));
+        }
         let material = match oid {
             ED25519_OID if params.is_none() => {
                 let bytes = bits.try_into().map_err(|_| BuilderError::InvalidKey)?;
@@ -583,6 +720,12 @@ impl PublicKey {
     pub fn algorithm(&self) -> KeyAlgorithm {
         match &self.0.material {
             PublicMaterial::Ed25519(_) => KeyAlgorithm::Ed25519,
+            #[cfg(feature = "pqc")]
+            PublicMaterial::MlDsa44(_) => KeyAlgorithm::MlDsa44,
+            #[cfg(feature = "pqc")]
+            PublicMaterial::MlDsa65(_) => KeyAlgorithm::MlDsa65,
+            #[cfg(feature = "pqc")]
+            PublicMaterial::MlDsa87(_) => KeyAlgorithm::MlDsa87,
             PublicMaterial::P256(_) => KeyAlgorithm::EcdsaP256,
             PublicMaterial::P384(_) => KeyAlgorithm::EcdsaP384,
             PublicMaterial::P521(_) => KeyAlgorithm::EcdsaP521,
@@ -606,7 +749,8 @@ impl PublicKey {
 
     /// Verifies a signature over `message` using the given scheme.
     ///
-    /// ECDSA signatures use the DER `(r, s)` form. This verifies only the signature.
+    /// ECDSA signatures use the DER `(r, s)` form. ML-DSA uses raw FIPS 204
+    /// signatures and an empty context. This verifies only the signature.
     ///
     /// # Errors
     /// Returns [`BuilderError::InvalidSignature`] for a malformed or incorrect
@@ -637,6 +781,18 @@ impl PublicKey {
                 key.verify_strict(message, &sig)
                     .map_err(|_| BuilderError::InvalidSignature)
             }
+            #[cfg(feature = "pqc")]
+            (PublicMaterial::MlDsa44(key), Kind::MlDsa(Variant::MlDsa44)) => {
+                mldsa::verify(key, message, signature)
+            }
+            #[cfg(feature = "pqc")]
+            (PublicMaterial::MlDsa65(key), Kind::MlDsa(Variant::MlDsa65)) => {
+                mldsa::verify(key, message, signature)
+            }
+            #[cfg(feature = "pqc")]
+            (PublicMaterial::MlDsa87(key), Kind::MlDsa(Variant::MlDsa87)) => {
+                mldsa::verify(key, message, signature)
+            }
             (PublicMaterial::P256(key), Kind::Ecdsa(hash)) => {
                 let sig = p256::ecdsa::DerSignature::from_bytes(signature)
                     .map_err(|_| BuilderError::InvalidSignature)?;
@@ -663,6 +819,23 @@ impl PublicKey {
     }
 }
 
+#[cfg(all(feature = "pki", feature = "pqc"))]
+fn mldsa_spki<P: ml_dsa::MlDsaParams>(
+    key: VerifyingKey<P>,
+    variant: Variant,
+    material: impl FnOnce(VerifyingKey<P>) -> PublicMaterial,
+) -> PublicKey {
+    let bits = key.encode();
+    let algorithm = variant.algorithm_der();
+    let size = crate::der::tlv_size(algorithm.len() + crate::der::tlv_size(bits.len() + 1));
+    let mut der = Vec::with_capacity(size);
+    write_sequence(&mut der, |out| {
+        out.extend_from_slice(algorithm);
+        write_bit_string(out, &bits);
+    });
+    PublicKey::with_bits(material(key), der, &bits)
+}
+
 fn key_identifier(bits: &[u8]) -> [u8; 20] {
     let mut id = [0; 20];
     id.copy_from_slice(&Sha256::digest(bits)[..20]);
@@ -684,13 +857,12 @@ fn spki_fields(der: &[u8]) -> Result<SpkiFields<'_>, BuilderError> {
 }
 
 #[cfg(feature = "pki")]
-fn import_ed25519(version: &[u8], mut fields: &[u8]) -> Result<PrivateKey, BuilderError> {
+fn one_asymmetric_key_fields<'a>(
+    version: &[u8],
+    mut fields: &'a [u8],
+) -> Result<(&'a [u8], Option<&'a [u8]>), BuilderError> {
     let invalid = |_| BuilderError::InvalidKey;
     let private = wire::take(&mut fields, 0, 4, false).map_err(invalid)?;
-    let seed: &[u8; 32] = wire::unwrapped(private.content, 4, false)
-        .map_err(invalid)?
-        .try_into()
-        .map_err(|_| BuilderError::InvalidKey)?;
     if fields.first() == Some(&0xa0) {
         // Optional IMPLICIT attributes precede the public key.
         wire::take(&mut fields, 2, 0, true).map_err(invalid)?;
@@ -707,6 +879,16 @@ fn import_ed25519(version: &[u8], mut fields: &[u8]) -> Result<PrivateKey, Build
         _ => return Err(BuilderError::InvalidKey),
     };
     wire::finish(fields).map_err(invalid)?;
+    Ok((private.content, public))
+}
+
+#[cfg(feature = "pki")]
+fn import_ed25519(version: &[u8], fields: &[u8]) -> Result<PrivateKey, BuilderError> {
+    let (private, public) = one_asymmetric_key_fields(version, fields)?;
+    let seed: &[u8; 32] = wire::unwrapped(private, 4, false)
+        .map_err(|_| BuilderError::InvalidKey)?
+        .try_into()
+        .map_err(|_| BuilderError::InvalidKey)?;
     let seed = Zeroizing::new(*seed);
     let key = ed25519_dalek::SigningKey::from_bytes(&seed);
     if public.is_some_and(|bytes| bytes != key.verifying_key().as_bytes()) {

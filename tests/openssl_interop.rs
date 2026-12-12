@@ -5,7 +5,7 @@ use std::{
     fs,
     io::{ErrorKind, Write as _},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Command, Output, Stdio},
     sync::atomic::{AtomicUsize, Ordering},
 };
 
@@ -15,6 +15,190 @@ use neotales_x509::{
 };
 use time::{Duration, OffsetDateTime};
 use zeroize::Zeroizing;
+
+#[cfg(feature = "pqc")]
+mod pqc {
+    use super::*;
+    use neotales_x509::KeyAlgorithm;
+
+    fn mldsa_available() -> bool {
+        if !available() {
+            return false;
+        }
+        let output = Command::new("openssl")
+            .args(["list", "-signature-algorithms"])
+            .output()
+            .unwrap();
+        let algorithms = String::from_utf8_lossy(&output.stdout);
+        if output.status.success()
+            && ["ML-DSA-44", "ML-DSA-65", "ML-DSA-87"]
+                .iter()
+                .all(|name| algorithms.contains(name))
+        {
+            return true;
+        }
+        assert!(
+            std::env::var_os("NEOTALES_REQUIRE_OPENSSL_PQC").is_none(),
+            "OpenSSL ML-DSA interoperability is required, but OpenSSL lacks ML-DSA"
+        );
+        eprintln!("Skipping OpenSSL ML-DSA interop: OpenSSL does not support ML-DSA");
+        false
+    }
+
+    fn tls_profile(validity: Validity) -> CertificateBuilder {
+        CertificateBuilder::tls_server(
+            name("pq.example"),
+            [SubjectAltName::Dns("pq.example".into())],
+            validity,
+        )
+    }
+
+    #[test]
+    fn openssl_verifies_strict_pq_chain_and_all_pq_csrs() {
+        if !mldsa_available() {
+            return;
+        }
+        let dir = Scratch::new();
+        let validity = window();
+        let root_key = PrivateKey::generate_mldsa87().unwrap();
+        let root = CertificateBuilder::root_ca(name("PQ Interop Root"), validity)
+            .self_sign(&root_key)
+            .unwrap();
+        dir.write_cert("root.pem", &root);
+        let root = Issuer::new(root, root_key).unwrap();
+
+        let intermediate_key = PrivateKey::generate_mldsa65().unwrap();
+        let intermediate = root
+            .issue(
+                &CertificateBuilder::intermediate_ca(
+                    name("PQ Interop Intermediate"),
+                    validity,
+                    Some(0),
+                ),
+                &intermediate_key.public_key(),
+            )
+            .unwrap();
+        dir.write_cert("intermediate.pem", &intermediate);
+        let intermediate = Issuer::new(intermediate, intermediate_key).unwrap();
+
+        let leaf_key = PrivateKey::generate_mldsa44().unwrap();
+        let leaf = intermediate
+            .issue(&tls_profile(validity), &leaf_key.public_key())
+            .unwrap();
+        dir.write_cert("leaf.pem", &leaf);
+        let output = openssl(
+            &dir.0,
+            &[
+                "verify",
+                "-x509_strict",
+                "-check_ss_sig",
+                "-purpose",
+                "sslserver",
+                "-verify_hostname",
+                "pq.example",
+                "-CAfile",
+                "root.pem",
+                "-untrusted",
+                "intermediate.pem",
+                "leaf.pem",
+            ],
+            &[],
+        );
+        assert_eq!(str::from_utf8(&output).unwrap().trim(), "leaf.pem: OK");
+
+        for algorithm in [
+            KeyAlgorithm::MlDsa44,
+            KeyAlgorithm::MlDsa65,
+            KeyAlgorithm::MlDsa87,
+        ] {
+            let (request, _) = RequestBuilder::new(name("Generated PQ CSR"))
+                .generate_and_sign(algorithm)
+                .unwrap();
+            let output = openssl_output(
+                &dir.0,
+                &["req", "-noout", "-verify"],
+                request.to_pem().unwrap().as_bytes(),
+            );
+            assert!([&output.stdout, &output.stderr].iter().any(|stream| {
+                String::from_utf8_lossy(stream).contains("self-signature verify OK")
+            }));
+        }
+    }
+
+    #[test]
+    fn openssl_pq_pkcs8_and_csr_exchange() {
+        if !mldsa_available() {
+            return;
+        }
+        let dir = Scratch::new();
+        let external = Zeroizing::new(openssl(
+            &dir.0,
+            &["genpkey", "-algorithm", "ML-DSA-65"],
+            &[],
+        ));
+        assert!(external.len() > 5000); // OpenSSL's default includes expanded material.
+        let imported = PrivateKey::from_pkcs8_pem(str::from_utf8(&external).unwrap()).unwrap();
+        assert_eq!(imported.algorithm(), KeyAlgorithm::MlDsa65);
+        assert_eq!(imported.to_pkcs8_der().unwrap().len(), 54); // Normalized to seed-only.
+
+        let req_args = [
+            "req",
+            "-new",
+            "-key",
+            "/dev/stdin",
+            "-subj",
+            "/CN=pq.example",
+        ];
+        let request = openssl(&dir.0, &req_args, &external);
+        let verified = CertificateRequest::from_pem(str::from_utf8(&request).unwrap())
+            .unwrap()
+            .verify_signature()
+            .unwrap();
+        assert!(verified.public_key().same_key(&imported.public_key()));
+
+        let local = PrivateKey::generate_mldsa65().unwrap();
+        let local_pem = local.to_pkcs8_pem().unwrap();
+        let public = openssl(
+            &dir.0,
+            &["pkey", "-pubout", "-outform", "DER"],
+            local_pem.as_bytes(),
+        );
+        assert_eq!(public, local.public_key().as_spki_der());
+        let request = openssl(&dir.0, &req_args, local_pem.as_bytes());
+        let local_verified = CertificateRequest::from_pem(str::from_utf8(&request).unwrap())
+            .unwrap()
+            .verify_signature()
+            .unwrap();
+        assert!(local_verified.public_key().same_key(&local.public_key()));
+
+        let validity = window();
+        let ca = CertificateBuilder::root_ca(name("PQ Enrollment CA"), validity)
+            .self_sign(&local)
+            .unwrap();
+        dir.write_cert("root.pem", &ca);
+        let issuer = Issuer::new(ca, local).unwrap();
+        let cert = issuer
+            .issue_request(&verified, &tls_profile(validity))
+            .unwrap();
+        dir.write_cert("enrolled.pem", &cert);
+        let output = openssl(
+            &dir.0,
+            &[
+                "verify",
+                "-x509_strict",
+                "-purpose",
+                "sslserver",
+                "-verify_hostname",
+                "pq.example",
+                "-CAfile",
+                "root.pem",
+                "enrolled.pem",
+            ],
+            &[],
+        );
+        assert_eq!(str::from_utf8(&output).unwrap().trim(), "enrolled.pem: OK");
+    }
+}
 
 fn available() -> bool {
     match Command::new("openssl").arg("version").output() {
@@ -40,6 +224,10 @@ fn available() -> bool {
 }
 
 fn openssl(cwd: &Path, args: &[&str], input: &[u8]) -> Vec<u8> {
+    openssl_output(cwd, args, input).stdout
+}
+
+fn openssl_output(cwd: &Path, args: &[&str], input: &[u8]) -> Output {
     let mut child = Command::new("openssl")
         .args(args)
         .current_dir(cwd)
@@ -55,7 +243,7 @@ fn openssl(cwd: &Path, args: &[&str], input: &[u8]) -> Vec<u8> {
         "openssl {args:?}: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    output.stdout
+    output
 }
 
 struct Scratch(PathBuf);

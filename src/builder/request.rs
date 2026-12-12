@@ -352,7 +352,7 @@ impl RequestIndex {
             signature: wire::range(der, signed.signature),
             subject: wire::range(der, subject.encoded),
             spki: wire::range(der, spki.encoded),
-            scheme: SignatureScheme::parse(signed.algorithm).ok(),
+            scheme: signed.scheme,
             extensions,
         })
     }

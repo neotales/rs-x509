@@ -1,13 +1,18 @@
 #![forbid(unsafe_code)]
 
-//! X.509 certificate issuance and inspection, PKCS#10 requests, and SSH codecs.
+//! Classical and post-quantum X.509 issuance and inspection, PKCS#10 requests,
+//! PEM, and opt-in SSH codecs.
 //!
 //! Keep the `PrivateKey` when creating a request with `RequestBuilder`.
 //! Certificate authorities verify proof of possession, then supply an approved
 //! `CertificateBuilder` profile to `Issuer::issue_request`. Neither proof
 //! of possession nor a certificate signature check establishes trust.
 //! SSH conversion is available separately in the SSH modules.
-//! Default features are `pki` and `pem`; `inspect` provides inspection alone.
+//! Default features are `pki`, `pem`, and `pqc`. To issue only classical
+//! certificates, disable default features and enable `pki` and `pem`.
+//! `pqc` alone enables DER inspection and verification for ML-DSA-44, ML-DSA-65,
+//! and ML-DSA-87. Combine it with `pki` for key generation, RFC 9881 PKCS#8
+//! import and export, and signing. Add `pem` for PEM access.
 //! SSH and `OpenSSH` modules require their respective opt-in features.
 //!
 //! ## Issue a leaf under a private CA
@@ -79,7 +84,7 @@
 //! # fn main() {}
 //! ```
 
-#[cfg(all(doctest, feature = "pki", feature = "pem", feature = "ssh-x509"))]
+#[cfg(all(doctest, feature = "pki", feature = "pem", feature = "pqc"))]
 #[doc = include_str!("../README.md")]
 mod readme_doctests {}
 
@@ -343,6 +348,10 @@ pub mod oids {
     pub const ML_KEM_768: &str = super::ML_KEM_768_OID;
     /// RFC 9935 ML-KEM-1024 (`2.16.840.1.101.3.4.4.3`).
     pub const ML_KEM_1024: &str = super::ML_KEM_1024_OID;
+    pub use super::{
+        ML_KEM_512_ALGORITHM_IDENTIFIER, ML_KEM_768_ALGORITHM_IDENTIFIER,
+        ML_KEM_1024_ALGORITHM_IDENTIFIER,
+    };
 }
 
 #[cfg(test)]

@@ -17,6 +17,146 @@ use time::{
 };
 use zeroize::ZeroizeOnDrop;
 
+#[cfg(feature = "pqc")]
+mod pqc {
+    use super::*;
+
+    fn tls_leaf() -> CertificateBuilder {
+        CertificateBuilder::tls_server(name("pq.example"), [dns("pq.example")], window())
+    }
+
+    #[test]
+    fn issues_pq_and_mixed_algorithm_chains() {
+        let root_key = PrivateKey::generate_mldsa87().unwrap();
+        let root_cert = CertificateBuilder::root_ca(name("PQ Root"), window())
+            .self_sign(&root_key)
+            .unwrap();
+        assert_eq!(root_cert.signature_scheme(), Some(SignatureScheme::MlDsa87));
+        root_cert
+            .verify_signature_with(&root_key.public_key())
+            .unwrap();
+        let root = Issuer::new(root_cert, root_key).unwrap();
+
+        let mid_key = PrivateKey::generate_mldsa65().unwrap();
+        let mid_cert = root
+            .issue_at(
+                &CertificateBuilder::intermediate_ca(name("PQ Intermediate"), window(), Some(0)),
+                &mid_key.public_key(),
+                NOW,
+            )
+            .unwrap();
+        assert_eq!(mid_cert.signature_scheme(), Some(SignatureScheme::MlDsa87));
+        mid_cert.verify_signature_with(&root.public_key()).unwrap();
+        let mid = Issuer::new(mid_cert, mid_key).unwrap();
+
+        let pq_key = PrivateKey::generate_mldsa44().unwrap();
+        let p256_key = PrivateKey::generate_p256().unwrap();
+        for subject in [pq_key.public_key(), p256_key.public_key()] {
+            let leaf = mid.issue_at(&tls_leaf(), &subject, NOW).unwrap();
+            assert_eq!(leaf.signature_scheme(), Some(SignatureScheme::MlDsa65));
+            assert!(leaf.public_key().unwrap().same_key(&subject));
+            leaf.verify_signature_with(&mid.public_key()).unwrap();
+        }
+
+        let (classical, public) = super::root(Some(0));
+        let leaf = classical
+            .issue_at(&tls_leaf(), &pq_key.public_key(), NOW)
+            .unwrap();
+        assert_eq!(leaf.signature_scheme(), Some(SignatureScheme::Ed25519));
+        assert_eq!(
+            leaf.public_key().unwrap().algorithm(),
+            KeyAlgorithm::MlDsa44
+        );
+        leaf.verify_signature_with(&public).unwrap();
+    }
+
+    #[test]
+    #[cfg(feature = "pem")]
+    fn verifies_pq_request_pem_before_issuance() {
+        let validity = Validity::from_now(Duration::days(30)).unwrap();
+        let ca_key = PrivateKey::generate_mldsa87().unwrap();
+        let ca = CertificateBuilder::root_ca(name("PQ Root"), validity)
+            .self_sign(&ca_key)
+            .unwrap();
+        let issuer = Issuer::new(ca, ca_key).unwrap();
+
+        let (request, retained_key) = RequestBuilder::new(name("requested.example"))
+            .add_san(dns("requested.example"))
+            .generate_and_sign(KeyAlgorithm::MlDsa65)
+            .unwrap();
+        let pem = request.to_pem().unwrap();
+        let verified = CertificateRequest::from_pem(&pem)
+            .unwrap()
+            .verify_signature()
+            .unwrap();
+        assert_eq!(
+            verified.request().signature_scheme(),
+            Some(SignatureScheme::MlDsa65)
+        );
+
+        let approved = CertificateBuilder::tls_server(
+            name("approved.example"),
+            [dns("approved.example")],
+            validity,
+        );
+        let cert = issuer.issue_request(&verified, &approved).unwrap();
+        assert_eq!(cert.subject_alt_names(), [dns("approved.example")]);
+        assert!(
+            cert.public_key()
+                .unwrap()
+                .same_key(&retained_key.public_key())
+        );
+        cert.verify_signature_with(&issuer.public_key()).unwrap();
+
+        let mut tampered = request.into_der();
+        let pos = tampered
+            .windows(b"requested.example".len())
+            .position(|bytes| bytes == b"requested.example")
+            .unwrap();
+        tampered[pos] = b'x';
+        assert_eq!(
+            CertificateRequest::from_der(&tampered)
+                .unwrap()
+                .verify_signature(),
+            Err(BuilderError::InvalidSignature)
+        );
+    }
+
+    #[test]
+    fn rejects_incompatible_pq_schemes_and_key_usage() {
+        let key = PrivateKey::generate_mldsa44().unwrap();
+        for scheme in [SignatureScheme::MlDsa65, SignatureScheme::Ed25519] {
+            assert_eq!(
+                tls_leaf().signature_scheme(scheme).self_sign(&key),
+                Err(BuilderError::UnsupportedAlgorithm)
+            );
+            assert_eq!(
+                key.public_key().verify_signature(scheme, b"message", &[]),
+                Err(BuilderError::UnsupportedAlgorithm)
+            );
+        }
+        for flag in [
+            KeyUsage::KEY_ENCIPHERMENT,
+            KeyUsage::DATA_ENCIPHERMENT,
+            KeyUsage::KEY_AGREEMENT,
+            KeyUsage::ENCIPHER_ONLY,
+            KeyUsage::DECIPHER_ONLY,
+        ] {
+            let usage = KeyUsage::DIGITAL_SIGNATURE | flag;
+            assert_eq!(
+                tls_leaf().key_usage(usage).self_sign(&key),
+                Err(BuilderError::InvalidKeyUsage)
+            );
+            assert_eq!(
+                RequestBuilder::new(name("PQ Usage"))
+                    .key_usage(usage)
+                    .sign(&key),
+                Err(BuilderError::InvalidKeyUsage)
+            );
+        }
+    }
+}
+
 const START: OffsetDateTime = datetime!(2025-01-01 0:00 UTC);
 const END: OffsetDateTime = datetime!(2030-01-01 0:00 UTC);
 const NOW: OffsetDateTime = datetime!(2025-02-01 0:00 UTC);

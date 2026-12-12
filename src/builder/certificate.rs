@@ -280,7 +280,6 @@ impl CertificateIndex {
         let spki = wire::seq(&mut tbs)?;
         validate_spki_structure(spki.content)?;
         let extensions = parse_optional_fields(der, tbs, version)?;
-        let (oid, _) = parse_algorithm_identifier(signed.algorithm).map_err(|()| DerError)?;
         Ok(Self {
             version,
             serial,
@@ -288,8 +287,8 @@ impl CertificateIndex {
             extensions,
             tbs: wire::range(der, signed.body.encoded),
             signature: wire::range(der, signed.signature),
-            signature_oid: wire::oid_text(oid)?,
-            signature_scheme: SignatureScheme::parse(signed.algorithm).ok(),
+            signature_oid: wire::oid_text(signed.signature_oid)?,
+            signature_scheme: signed.scheme,
             issuer: wire::range(der, issuer.encoded),
             subject: wire::range(der, subject.encoded),
             spki: wire::range(der, spki.encoded),

@@ -2,7 +2,7 @@
 
 use std::{fmt::Write as _, ops::Range};
 
-use super::BuilderError;
+use super::{BuilderError, SignatureScheme};
 use crate::der::{DerCursor, DerError, DerTlv, has_tag, next_tlv, validated_tlv};
 #[cfg(feature = "pki")]
 use crate::der::{write_bit_string, write_sequence};
@@ -165,6 +165,8 @@ pub(super) fn signed_sequence(body: &[u8], alg: &[u8], signature: &[u8]) -> Vec<
 pub(super) struct Signed<'a> {
     pub(super) body: DerTlv<'a>,
     pub(super) algorithm: DerTlv<'a>,
+    pub(super) signature_oid: &'a [u8],
+    pub(super) scheme: Option<SignatureScheme>,
     pub(super) signature: &'a [u8],
 }
 
@@ -172,12 +174,14 @@ pub(super) fn parse_signed(der: &[u8]) -> Result<Signed<'_>, DerError> {
     let mut fields = document(der)?.content;
     let body = seq(&mut fields)?;
     let algorithm = seq(&mut fields)?;
-    crate::der::parse_algorithm_identifier(algorithm).map_err(|()| DerError)?;
+    let (signature_oid, scheme) = SignatureScheme::inspect(algorithm)?;
     let signature = bit_bytes(take_any(&mut fields)?)?;
     finish(fields)?;
     Ok(Signed {
         body,
         algorithm,
+        signature_oid,
+        scheme,
         signature,
     })
 }
