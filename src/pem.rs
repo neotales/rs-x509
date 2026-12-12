@@ -169,9 +169,16 @@ pub(crate) fn decode_zeroizing(pem: &str, label: &str) -> Result<Zeroizing<Vec<u
 /// # Errors
 /// Returns [`PemError`] from [`decode`], or [`PemError::Der`] for malformed DER.
 pub fn decode_der(pem: &str, expected_label: &str) -> Result<Vec<u8>, PemError> {
-    let mut der = decode_zeroizing(pem, expected_label)?;
+    decode_der_zeroizing(pem, expected_label).map(|mut der| std::mem::take(&mut *der))
+}
+
+pub(crate) fn decode_der_zeroizing(
+    pem: &str,
+    expected_label: &str,
+) -> Result<Zeroizing<Vec<u8>>, PemError> {
+    let der = decode_zeroizing(pem, expected_label)?;
     validate_der(&der)?;
-    Ok(std::mem::take(&mut *der))
+    Ok(der)
 }
 
 /// Decodes a nonempty bundle of consecutively framed blocks with the same label.

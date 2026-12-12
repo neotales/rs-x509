@@ -1,54 +1,66 @@
-//! Key generation, PKCS#8 import, SubjectKeyIdentifier, and signing for [`super::CertificateBuilder`].
+use std::{fmt, sync::Arc};
 
-use std::fmt;
-
-use p256::ecdsa::{DerSignature as P256DerSignature, SigningKey as P256SigningKey};
 use p256::elliptic_curve::rand_core::{TryCryptoRng, TryRng};
-use p384::ecdsa::{DerSignature as P384DerSignature, SigningKey as P384SigningKey};
-use p521::ecdsa::{DerSignature as P521DerSignature, SigningKey as P521SigningKey};
+use rsa::pkcs1::EncodeRsaPrivateKey as _;
 use rsa::pkcs8::{
     DecodePrivateKey as _, EncodePrivateKey as _, EncodePublicKey as _, PrivateKeyInfoRef,
 };
 use rsa::signature::{
-    RandomizedSigner as _, SignatureEncoding as _, Signer as _, hazmat::PrehashSigner as _,
+    Signer as _,
+    hazmat::{PrehashSigner as _, PrehashVerifier as _},
 };
 use rsa::traits::PublicKeyParts as _;
 use sha2::{Digest, Sha256, Sha384, Sha512};
-use zeroize::{Zeroize, Zeroizing};
+use subtle::ConstantTimeEq as _;
+use zeroize::{ZeroizeOnDrop, Zeroizing};
 
-use super::{BuilderError, RsaPadding, SigningHash, der};
+use super::{
+    BuilderError, SignatureScheme,
+    signature::{Hash, Kind, null_or_absent},
+    wire,
+};
 use crate::der::{
-    EC_OID, ED25519_OID, P256_CURVE_OID, P384_CURVE_OID, P521_CURVE_OID, RSA_OID, SHA256_OID,
-    SHA384_OID, SHA512_OID,
+    EC_OID, ED25519_OID, P256_CURVE_OID, P384_CURVE_OID, P521_CURVE_OID, RSA_OID, has_tag,
+    parse_algorithm_identifier, write_bit_string, write_constructed, write_integer_unsigned,
+    write_octet_string, write_octet_string_with, write_oid, write_sequence,
 };
 use crate::pem;
 
-const OID_ECDSA_SHA256: &str = "1.2.840.10045.4.3.2";
-const OID_ECDSA_SHA384: &str = "1.2.840.10045.4.3.3";
-const OID_ECDSA_SHA512: &str = "1.2.840.10045.4.3.4";
-
-const OID_RSA_SHA256: &str = "1.2.840.113549.1.1.11";
-const OID_RSA_SHA384: &str = "1.2.840.113549.1.1.12";
-const OID_RSA_SHA512: &str = "1.2.840.113549.1.1.13";
-const OID_RSASSA_PSS: &str = "1.2.840.113549.1.1.10";
-const OID_MGF1: &str = "1.2.840.113549.1.1.8";
-
 const MIN_RSA_BITS: usize = 2048;
-const MAX_RSA_BITS: usize = 16384;
+const MAX_RSA_BITS: usize = 16_384;
 
-pub(crate) struct OsRng;
+/// Supported subject public-key algorithms.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum KeyAlgorithm {
+    /// Ed25519.
+    Ed25519,
+    /// NIST P-256.
+    EcdsaP256,
+    /// NIST P-384.
+    EcdsaP384,
+    /// NIST P-521.
+    EcdsaP521,
+    /// RSA with the indicated actual modulus size.
+    Rsa {
+        /// Number of significant bits in the modulus.
+        bits: usize,
+    },
+}
+
+struct OsRng;
 
 impl TryRng for OsRng {
     type Error = BuilderError;
 
     fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
-        let mut bytes = [0_u8; 4];
+        let mut bytes = [0; 4];
         self.try_fill_bytes(&mut bytes)?;
         Ok(u32::from_le_bytes(bytes))
     }
 
     fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
-        let mut bytes = [0_u8; 8];
+        let mut bytes = [0; 8];
         self.try_fill_bytes(&mut bytes)?;
         Ok(u64::from_le_bytes(bytes))
     }
@@ -60,413 +72,775 @@ impl TryRng for OsRng {
 
 impl TryCryptoRng for OsRng {}
 
-enum KeyMaterial {
+#[derive(ZeroizeOnDrop)]
+enum PrivateMaterial {
     Ed25519(ed25519_dalek::SigningKey),
-    P256(p256::SecretKey),
-    P384(p384::SecretKey),
-    P521(p521::SecretKey),
-    Rsa(Box<rsa::PrivateKey>),
+    P256(p256::ecdsa::SigningKey),
+    P384(p384::ecdsa::SigningKey),
+    P521(p521::ecdsa::SigningKey),
+    Rsa(rsa::PrivateKey),
 }
 
-impl Drop for KeyMaterial {
-    fn drop(&mut self) {
-        match self {
-            Self::Ed25519(key) => {
-                let mut zero = [0_u8; 32];
-                *key = ed25519_dalek::SigningKey::from_bytes(&zero);
-                zero.zeroize();
+/// Caller-owned signing key. Backend secret material is wiped on drop.
+///
+/// It is not cloneable or comparable. Unencrypted PKCS#8 export is explicit;
+/// the caller must protect any copies it makes.
+#[derive(ZeroizeOnDrop)]
+pub struct PrivateKey {
+    material: PrivateMaterial,
+    #[zeroize(skip)]
+    public: PublicKey,
+}
+
+impl fmt::Debug for PrivateKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PrivateKey([REDACTED])")
+    }
+}
+
+impl PrivateKey {
+    /// Generates a key with system randomness.
+    ///
+    /// # Errors
+    /// Returns a key size, entropy, or backend error immediately.
+    pub fn generate(algorithm: KeyAlgorithm) -> Result<Self, BuilderError> {
+        match algorithm {
+            KeyAlgorithm::Ed25519 => Self::generate_ed25519(),
+            KeyAlgorithm::EcdsaP256 => Self::generate_p256(),
+            KeyAlgorithm::EcdsaP384 => Self::generate_p384(),
+            KeyAlgorithm::EcdsaP521 => Self::generate_p521(),
+            KeyAlgorithm::Rsa { bits } => Self::generate_rsa(bits),
+        }
+    }
+
+    /// Generates an Ed25519 key with system randomness.
+    ///
+    /// # Errors
+    /// Returns an entropy or backend encoding error.
+    pub fn generate_ed25519() -> Result<Self, BuilderError> {
+        let mut seed = Zeroizing::new([0; 32]);
+        OsRng.try_fill_bytes(seed.as_mut())?;
+        Self::from_material(PrivateMaterial::Ed25519(
+            ed25519_dalek::SigningKey::from_bytes(&seed),
+        ))
+    }
+
+    /// Generates a NIST P-256 key with system randomness.
+    ///
+    /// # Errors
+    /// Returns an entropy or backend encoding error.
+    pub fn generate_p256() -> Result<Self, BuilderError> {
+        Self::generate_ec::<32>(0xff, |raw| {
+            p256::ecdsa::SigningKey::from_slice(raw)
+                .ok()
+                .map(PrivateMaterial::P256)
+        })
+    }
+
+    /// Generates a NIST P-384 key with system randomness.
+    ///
+    /// # Errors
+    /// Returns an entropy or backend encoding error.
+    pub fn generate_p384() -> Result<Self, BuilderError> {
+        Self::generate_ec::<48>(0xff, |raw| {
+            p384::ecdsa::SigningKey::from_slice(raw)
+                .ok()
+                .map(PrivateMaterial::P384)
+        })
+    }
+
+    /// Generates a NIST P-521 key with system randomness.
+    ///
+    /// # Errors
+    /// Returns an entropy or backend encoding error.
+    pub fn generate_p521() -> Result<Self, BuilderError> {
+        Self::generate_ec::<66>(1, |raw| {
+            p521::ecdsa::SigningKey::from_slice(raw)
+                .ok()
+                .map(PrivateMaterial::P521)
+        })
+    }
+
+    fn generate_ec<const N: usize>(
+        high_byte_mask: u8,
+        parse_scalar: impl Fn(&[u8]) -> Option<PrivateMaterial>,
+    ) -> Result<Self, BuilderError> {
+        let mut scalar = Zeroizing::new([0; N]);
+        for _ in 0..128 {
+            OsRng.try_fill_bytes(scalar.as_mut())?;
+            scalar[0] &= high_byte_mask;
+            if let Some(key) = parse_scalar(scalar.as_slice()) {
+                return Self::from_material(key);
             }
-            Self::P256(_) | Self::P384(_) | Self::P521(_) | Self::Rsa(_) => {
-                // `SecretKey` and `rsa::PrivateKey` zeroize on drop.
+        }
+        Err(BuilderError::Entropy)
+    }
+
+    /// Generates a two-prime RSA key in `2048..=16384` bits, in 1024-bit increments.
+    ///
+    /// # Errors
+    /// Returns a key size, entropy, or backend error.
+    pub fn generate_rsa(bits: usize) -> Result<Self, BuilderError> {
+        rsa_size(bits)?;
+        if !bits.is_multiple_of(1024) {
+            return Err(BuilderError::RsaKeySizeRefused);
+        }
+        let key = rsa::PrivateKey::new(&mut OsRng, bits).map_err(|error| {
+            if error == rsa::Error::Rng {
+                BuilderError::Entropy
+            } else {
+                BuilderError::InvalidKey
             }
+        })?;
+        Self::from_material(PrivateMaterial::Rsa(key))
+    }
+
+    /// Imports exactly one unencrypted PKCS#8 key.
+    ///
+    /// RSA keys must have two balanced factors accepted by the backend and a
+    /// 2048–16384-bit modulus. Import checks component bounds and CRT consistency
+    /// but is not a primality certificate for the supplied factors.
+    ///
+    /// # Errors
+    /// Rejects malformed, inconsistent, unsupported, or out-of-policy keys.
+    pub fn from_pkcs8_der(der: &[u8]) -> Result<Self, BuilderError> {
+        wire::document(der).map_err(|_| BuilderError::InvalidKey)?;
+        let info = PrivateKeyInfoRef::try_from(der).map_err(|_| BuilderError::InvalidKey)?;
+        let mut inner_public = None;
+        let material = match info.algorithm.oid.as_bytes() {
+            ED25519_OID if info.algorithm.parameters.is_none() => PrivateMaterial::Ed25519(
+                ed25519_dalek::SigningKey::from_pkcs8_der(der)
+                    .map_err(|_| BuilderError::InvalidKey)?,
+            ),
+            EC_OID => {
+                let curve = info
+                    .algorithm
+                    .parameters_oid()
+                    .map_err(|_| BuilderError::InvalidKey)?;
+                let (material, public) = import_ec(curve.as_bytes(), info.private_key.as_bytes())?;
+                inner_public = public;
+                material
+            }
+            RSA_OID => PrivateMaterial::Rsa(import_rsa(der, info.private_key.as_bytes())?),
+            _ => return Err(BuilderError::UnsupportedAlgorithm),
+        };
+        let outer_public = info
+            .public_key
+            .map(|bits| bits.as_bytes().ok_or(BuilderError::InvalidKey))
+            .transpose()?;
+        let key = Self::from_material(material)?;
+        for encoded in [inner_public, outer_public].into_iter().flatten() {
+            if !key.public.matches_payload(encoded)? {
+                return Err(BuilderError::InvalidKey);
+            }
+        }
+        Ok(key)
+    }
+
+    /// Imports one unencrypted `PRIVATE KEY` PEM block.
+    ///
+    /// # Errors
+    /// Rejects invalid framing or any key rejected by [`Self::from_pkcs8_der`].
+    pub fn from_pkcs8_pem(pem: &str) -> Result<Self, BuilderError> {
+        Self::from_pkcs8_der(&pem::decode_der_zeroizing(pem, "PRIVATE KEY")?)
+    }
+
+    fn from_material(material: PrivateMaterial) -> Result<Self, BuilderError> {
+        let (public, spki) = match &material {
+            PrivateMaterial::Ed25519(key) => {
+                let public = key.verifying_key();
+                (PublicMaterial::Ed25519(public), public.to_public_key_der())
+            }
+            PrivateMaterial::P256(key) => {
+                let public = key.verifying_key();
+                (PublicMaterial::P256(*public), public.to_public_key_der())
+            }
+            PrivateMaterial::P384(key) => {
+                let public = key.verifying_key();
+                (PublicMaterial::P384(*public), public.to_public_key_der())
+            }
+            PrivateMaterial::P521(key) => {
+                let public = key.verifying_key();
+                (PublicMaterial::P521(*public), public.to_public_key_der())
+            }
+            PrivateMaterial::Rsa(key) => {
+                let public = key.to_public_key();
+                let spki = public.to_public_key_der();
+                (PublicMaterial::Rsa(public), spki)
+            }
+        };
+        let der = spki.map_err(|_| BuilderError::Encoding)?.into_vec();
+        Ok(Self {
+            material,
+            public: PublicKey::from_material(public, der)?,
+        })
+    }
+
+    /// Returns the key algorithm.
+    #[must_use]
+    pub fn algorithm(&self) -> KeyAlgorithm {
+        self.public.algorithm()
+    }
+
+    /// Returns the default scheme for the key: curve-appropriate ECDSA, pure
+    /// Ed25519, or RSA PKCS#1 v1.5 with SHA-256.
+    #[must_use]
+    pub fn default_signature_scheme(&self) -> SignatureScheme {
+        match self.algorithm() {
+            KeyAlgorithm::Ed25519 => SignatureScheme::Ed25519,
+            KeyAlgorithm::EcdsaP256 => SignatureScheme::EcdsaSha256,
+            KeyAlgorithm::EcdsaP384 => SignatureScheme::EcdsaSha384,
+            KeyAlgorithm::EcdsaP521 => SignatureScheme::EcdsaSha512,
+            KeyAlgorithm::Rsa { .. } => SignatureScheme::RsaPkcs1Sha256,
+        }
+    }
+
+    /// Returns the precomputed public key without deriving it again.
+    #[must_use]
+    pub fn public_key(&self) -> PublicKey {
+        self.public.clone()
+    }
+
+    /// Exports unencrypted PKCS#8 DER in a zeroizing buffer.
+    ///
+    /// # Errors
+    /// Returns [`BuilderError::Encoding`] if the backend cannot encode the key.
+    pub fn to_pkcs8_der(&self) -> Result<Zeroizing<Vec<u8>>, BuilderError> {
+        let doc = match &self.material {
+            PrivateMaterial::Ed25519(key) => key.to_pkcs8_der(),
+            PrivateMaterial::P256(key) => {
+                return Ok(export_ec(
+                    P256_CURVE_OID,
+                    &Zeroizing::new(key.to_bytes()),
+                    key.verifying_key().to_sec1_point(false).as_bytes(),
+                ));
+            }
+            PrivateMaterial::P384(key) => {
+                return Ok(export_ec(
+                    P384_CURVE_OID,
+                    &Zeroizing::new(key.to_bytes()),
+                    key.verifying_key().to_sec1_point(false).as_bytes(),
+                ));
+            }
+            PrivateMaterial::P521(key) => {
+                return Ok(export_ec(
+                    P521_CURVE_OID,
+                    &Zeroizing::new(key.to_bytes()),
+                    key.verifying_key().to_sec1_point(false).as_bytes(),
+                ));
+            }
+            PrivateMaterial::Rsa(key) => key.to_pkcs8_der(),
+        };
+        Ok(doc.map_err(|_| BuilderError::Encoding)?.to_bytes())
+    }
+
+    /// Exports unencrypted PKCS#8 PEM in a zeroizing buffer.
+    ///
+    /// # Errors
+    /// Returns an encoding error if the key cannot be exported.
+    pub fn to_pkcs8_pem(&self) -> Result<Zeroizing<String>, BuilderError> {
+        Ok(pem::encode_zeroizing("PRIVATE KEY", &self.to_pkcs8_der()?)?)
+    }
+
+    pub(super) fn sign(
+        &self,
+        scheme: SignatureScheme,
+        message: &[u8],
+    ) -> Result<Vec<u8>, BuilderError> {
+        match (&self.material, scheme.kind()) {
+            (PrivateMaterial::Ed25519(key), Kind::Ed25519) => key
+                .try_sign(message)
+                .map(|sig| sig.to_bytes().to_vec())
+                .map_err(|_| BuilderError::SigningFailed),
+            (PrivateMaterial::P256(key), Kind::Ecdsa(hash)) => {
+                hash.with_digest(message, |digest| {
+                    let sig: p256::ecdsa::DerSignature = key
+                        .sign_prehash(digest)
+                        .map_err(|_| BuilderError::SigningFailed)?;
+                    Ok(sig.as_bytes().to_vec())
+                })
+            }
+            (PrivateMaterial::P384(key), Kind::Ecdsa(hash)) => {
+                hash.with_digest(message, |digest| {
+                    let sig: p384::ecdsa::DerSignature = key
+                        .sign_prehash(digest)
+                        .map_err(|_| BuilderError::SigningFailed)?;
+                    Ok(sig.as_bytes().to_vec())
+                })
+            }
+            (PrivateMaterial::P521(key), Kind::Ecdsa(hash)) => {
+                hash.with_digest(message, |digest| {
+                    let sig: p521::ecdsa::DerSignature = key
+                        .sign_prehash(digest)
+                        .map_err(|_| BuilderError::SigningFailed)?;
+                    Ok(sig.as_bytes().to_vec())
+                })
+            }
+            (PrivateMaterial::Rsa(key), kind @ (Kind::RsaPkcs1(_) | Kind::RsaPss(_))) => {
+                sign_rsa(key, kind, message)
+            }
+            _ => Err(BuilderError::UnsupportedAlgorithm),
         }
     }
 }
 
-pub(crate) struct SubjectKey {
-    material: KeyMaterial,
-    pkcs8_der: Zeroizing<Vec<u8>>,
-    spki_der: Vec<u8>,
+#[derive(Eq, PartialEq)]
+enum PublicMaterial {
+    Ed25519(ed25519_dalek::VerifyingKey),
+    P256(p256::ecdsa::VerifyingKey),
+    P384(p384::ecdsa::VerifyingKey),
+    P521(p521::ecdsa::VerifyingKey),
+    Rsa(rsa::PublicKey),
 }
 
-impl fmt::Debug for SubjectKey {
+struct PublicKeyData {
+    material: PublicMaterial,
+    der: Vec<u8>,
+    key_identifier: [u8; 20],
+}
+
+/// Validated public key and its original DER `SubjectPublicKeyInfo`.
+///
+/// Equality compares the SPKI encoding. Use [`Self::same_key`] to compare
+/// normalized public key components across accepted encodings.
+#[derive(Clone)]
+pub struct PublicKey(Arc<PublicKeyData>);
+
+impl fmt::Debug for PublicKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SubjectKey")
-            .field("spki_len", &self.spki_der.len())
+        f.debug_struct("PublicKey")
+            .field("algorithm", &self.algorithm())
             .finish_non_exhaustive()
     }
 }
 
-impl SubjectKey {
-    pub(crate) fn generate_ed25519() -> Result<Self, BuilderError> {
-        let mut seed = Zeroizing::new([0_u8; 32]);
-        getrandom::fill(seed.as_mut()).map_err(|_| BuilderError::Entropy)?;
-        let signing = ed25519_dalek::SigningKey::from_bytes(&seed);
-        Self::from_ed25519(signing)
+impl PartialEq for PublicKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_spki_der() == other.as_spki_der()
     }
+}
 
-    pub(crate) fn generate_p256() -> Result<Self, BuilderError> {
-        for _ in 0..128 {
-            let mut raw = Zeroizing::new([0_u8; 32]);
-            getrandom::fill(raw.as_mut()).map_err(|_| BuilderError::Entropy)?;
-            if let Ok(secret) = p256::SecretKey::from_slice(raw.as_slice()) {
-                return Self::from_p256(secret);
-            }
+impl Eq for PublicKey {}
+
+impl PublicKey {
+    fn matches_payload(&self, bytes: &[u8]) -> Result<bool, BuilderError> {
+        let (_, _, original) = spki_fields(self.as_spki_der())?;
+        if original == bytes {
+            return Ok(true);
         }
-        Err(BuilderError::Entropy)
+        // An embedded EC public key may use either point encoding.
+        Ok(match &self.0.material {
+            PublicMaterial::P256(key) => key.to_sec1_point(true).as_bytes() == bytes,
+            PublicMaterial::P384(key) => key.to_sec1_point(true).as_bytes() == bytes,
+            PublicMaterial::P521(key) => key.to_sec1_point(true).as_bytes() == bytes,
+            PublicMaterial::Ed25519(_) | PublicMaterial::Rsa(_) => false,
+        })
     }
 
-    pub(crate) fn generate_p384() -> Result<Self, BuilderError> {
-        for _ in 0..128 {
-            let mut raw = Zeroizing::new([0_u8; 48]);
-            getrandom::fill(raw.as_mut()).map_err(|_| BuilderError::Entropy)?;
-            if let Ok(secret) = p384::SecretKey::from_slice(raw.as_slice()) {
-                return Self::from_p384(secret);
-            }
-        }
-        Err(BuilderError::Entropy)
-    }
-
-    pub(crate) fn generate_p521() -> Result<Self, BuilderError> {
-        for _ in 0..128 {
-            let mut raw = Zeroizing::new([0_u8; 66]);
-            getrandom::fill(raw.as_mut()).map_err(|_| BuilderError::Entropy)?;
-            raw[0] &= 1;
-            if let Ok(secret) = p521::SecretKey::from_slice(raw.as_slice()) {
-                return Self::from_p521(secret);
-            }
-        }
-        Err(BuilderError::Entropy)
-    }
-
-    pub(crate) fn generate_rsa(bits: usize) -> Result<Self, BuilderError> {
-        validate_rsa_bits(bits)?;
-        let key = rsa::PrivateKey::new(&mut OsRng, bits).map_err(|_| BuilderError::InvalidKey)?;
-        Self::from_rsa(key)
-    }
-
-    pub(crate) fn from_pkcs8_der(der_bytes: &[u8]) -> Result<Self, BuilderError> {
-        let info = PrivateKeyInfoRef::try_from(der_bytes).map_err(|_| BuilderError::InvalidKey)?;
-        match info.algorithm.oid.as_bytes() {
-            ED25519_OID => {
-                let signing = ed25519_dalek::SigningKey::from_pkcs8_der(der_bytes)
+    /// Imports exactly one DER SPKI with a supported, validated public key.
+    ///
+    /// RSA modulus sizes are 2048–16384 bits; the RSA backend bounds the odd
+    /// public exponent to `3..=(2^33 - 1)`.
+    ///
+    /// # Errors
+    /// Rejects invalid DER, unsupported algorithms, or invalid key components.
+    pub fn from_spki_der(der: &[u8]) -> Result<Self, BuilderError> {
+        let (oid, params, bits) = spki_fields(der)?;
+        let material = match oid {
+            ED25519_OID if params.is_none() => {
+                let bytes = bits.try_into().map_err(|_| BuilderError::InvalidKey)?;
+                let key = ed25519_dalek::VerifyingKey::from_bytes(bytes)
                     .map_err(|_| BuilderError::InvalidKey)?;
-                Self::from_ed25519(signing)
-            }
-            EC_OID => {
-                let curve_oid = info
-                    .algorithm
-                    .parameters_oid()
-                    .map_err(|_| BuilderError::CurveRefused)?;
-                match curve_oid.as_bytes() {
-                    P256_CURVE_OID => {
-                        let secret = p256::SecretKey::from_pkcs8_der(der_bytes)
-                            .map_err(|_| BuilderError::InvalidKey)?;
-                        Self::from_p256(secret)
-                    }
-                    P384_CURVE_OID => {
-                        let secret = p384::SecretKey::from_pkcs8_der(der_bytes)
-                            .map_err(|_| BuilderError::InvalidKey)?;
-                        Self::from_p384(secret)
-                    }
-                    P521_CURVE_OID => {
-                        let secret = p521::SecretKey::from_pkcs8_der(der_bytes)
-                            .map_err(|_| BuilderError::InvalidKey)?;
-                        Self::from_p521(secret)
-                    }
-                    _ => Err(BuilderError::CurveRefused),
+                if key.is_weak() || key.to_edwards().compress().to_bytes() != *bytes {
+                    return Err(BuilderError::InvalidKey);
                 }
+                PublicMaterial::Ed25519(key)
             }
-            RSA_OID => {
-                let key = rsa::PrivateKey::from_pkcs8_der(der_bytes)
-                    .map_err(|_| BuilderError::InvalidKey)?;
-                validate_rsa_bits(usize::try_from(key.n().bit_width()).unwrap_or(0))?;
-                Self::from_rsa(key)
-            }
-            _ => Err(BuilderError::InvalidKey),
+            EC_OID => match params
+                .filter(|p| has_tag(*p, 0, 6, false))
+                .map(|p| p.content)
+            {
+                Some(P256_CURVE_OID) => PublicMaterial::P256(
+                    p256::ecdsa::VerifyingKey::from_sec1_bytes(bits)
+                        .map_err(|_| BuilderError::InvalidKey)?,
+                ),
+                Some(P384_CURVE_OID) => PublicMaterial::P384(
+                    p384::ecdsa::VerifyingKey::from_sec1_bytes(bits)
+                        .map_err(|_| BuilderError::InvalidKey)?,
+                ),
+                Some(P521_CURVE_OID) => PublicMaterial::P521(
+                    p521::ecdsa::VerifyingKey::from_sec1_bytes(bits)
+                        .map_err(|_| BuilderError::InvalidKey)?,
+                ),
+                _ => return Err(BuilderError::UnsupportedAlgorithm),
+            },
+            RSA_OID if null_or_absent(params) => PublicMaterial::Rsa(parse_rsa_public(bits)?),
+            _ => return Err(BuilderError::UnsupportedAlgorithm),
+        };
+        Ok(Self::with_bits(material, der.to_vec(), bits))
+    }
+
+    /// Imports a single `PUBLIC KEY` PEM block.
+    ///
+    /// # Errors
+    /// Rejects invalid framing or an invalid or unsupported public key.
+    pub fn from_spki_pem(pem: &str) -> Result<Self, BuilderError> {
+        Self::from_spki_der(&pem::decode_der(pem, "PUBLIC KEY")?)
+    }
+
+    fn from_material(material: PublicMaterial, der: Vec<u8>) -> Result<Self, BuilderError> {
+        let (_, _, bits) = spki_fields(&der)?;
+        let key_identifier = key_identifier(bits);
+        Ok(Self(Arc::new(PublicKeyData {
+            material,
+            der,
+            key_identifier,
+        })))
+    }
+
+    fn with_bits(material: PublicMaterial, der: Vec<u8>, bits: &[u8]) -> Self {
+        Self(Arc::new(PublicKeyData {
+            material,
+            der,
+            key_identifier: key_identifier(bits),
+        }))
+    }
+
+    /// Borrows the original DER SPKI.
+    #[must_use]
+    pub fn as_spki_der(&self) -> &[u8] {
+        &self.0.der
+    }
+
+    /// Encodes the SPKI as `PUBLIC KEY` PEM.
+    ///
+    /// # Errors
+    /// Returns an error if the PEM encoder rejects the payload.
+    pub fn to_spki_pem(&self) -> Result<String, BuilderError> {
+        Ok(pem::encode("PUBLIC KEY", self.as_spki_der())?)
+    }
+
+    /// Returns the decoded public-key algorithm.
+    #[must_use]
+    pub fn algorithm(&self) -> KeyAlgorithm {
+        match &self.0.material {
+            PublicMaterial::Ed25519(_) => KeyAlgorithm::Ed25519,
+            PublicMaterial::P256(_) => KeyAlgorithm::EcdsaP256,
+            PublicMaterial::P384(_) => KeyAlgorithm::EcdsaP384,
+            PublicMaterial::P521(_) => KeyAlgorithm::EcdsaP521,
+            PublicMaterial::Rsa(key) => KeyAlgorithm::Rsa {
+                bits: key.n().bit_width_vartime() as usize,
+            },
         }
     }
 
-    pub(crate) fn from_pkcs8_pem(pem_text: &str) -> Result<Self, BuilderError> {
-        let der_bytes = Zeroizing::new(
-            pem::decode(pem_text, "PRIVATE KEY").map_err(|_| BuilderError::InvalidKey)?,
-        );
-        Self::from_pkcs8_der(&der_bytes)
+    /// Returns SHA-256 truncated to 20 bytes over the SPKI BIT STRING payload.
+    #[must_use]
+    pub fn key_identifier(&self) -> [u8; 20] {
+        self.0.key_identifier
     }
 
-    fn from_ed25519(signing: ed25519_dalek::SigningKey) -> Result<Self, BuilderError> {
-        let doc = signing
-            .to_pkcs8_der()
-            .map_err(|_| BuilderError::InvalidKey)?;
-        let pkcs8_der = Zeroizing::new(doc.as_bytes().to_vec());
-        let spki_der = signing
-            .verifying_key()
-            .to_public_key_der()
-            .map_err(|_| BuilderError::InvalidKey)?
-            .as_bytes()
-            .to_vec();
-        Ok(Self {
-            material: KeyMaterial::Ed25519(signing),
-            pkcs8_der,
-            spki_der,
-        })
+    /// Compares decoded public key components, not the SPKI encoding.
+    #[must_use]
+    pub fn same_key(&self, other: &Self) -> bool {
+        self.0.material == other.0.material
     }
 
-    fn from_p256(secret: p256::SecretKey) -> Result<Self, BuilderError> {
-        let doc = secret
-            .to_pkcs8_der()
-            .map_err(|_| BuilderError::InvalidKey)?;
-        let pkcs8_der = Zeroizing::new(doc.as_bytes().to_vec());
-        let spki_der = secret
-            .public_key()
-            .to_public_key_der()
-            .map_err(|_| BuilderError::InvalidKey)?
-            .as_bytes()
-            .to_vec();
-        Ok(Self {
-            material: KeyMaterial::P256(secret),
-            pkcs8_der,
-            spki_der,
-        })
-    }
-
-    fn from_p384(secret: p384::SecretKey) -> Result<Self, BuilderError> {
-        let doc = secret
-            .to_pkcs8_der()
-            .map_err(|_| BuilderError::InvalidKey)?;
-        let pkcs8_der = Zeroizing::new(doc.as_bytes().to_vec());
-        let spki_der = secret
-            .public_key()
-            .to_public_key_der()
-            .map_err(|_| BuilderError::InvalidKey)?
-            .as_bytes()
-            .to_vec();
-        Ok(Self {
-            material: KeyMaterial::P384(secret),
-            pkcs8_der,
-            spki_der,
-        })
-    }
-
-    fn from_p521(secret: p521::SecretKey) -> Result<Self, BuilderError> {
-        let doc = secret
-            .to_pkcs8_der()
-            .map_err(|_| BuilderError::InvalidKey)?;
-        let pkcs8_der = Zeroizing::new(doc.as_bytes().to_vec());
-        let spki_der = secret
-            .public_key()
-            .to_public_key_der()
-            .map_err(|_| BuilderError::InvalidKey)?
-            .as_bytes()
-            .to_vec();
-        Ok(Self {
-            material: KeyMaterial::P521(secret),
-            pkcs8_der,
-            spki_der,
-        })
-    }
-
-    fn from_rsa(key: rsa::PrivateKey) -> Result<Self, BuilderError> {
-        let doc = key.to_pkcs8_der().map_err(|_| BuilderError::InvalidKey)?;
-        let pkcs8_der = Zeroizing::new(doc.as_bytes().to_vec());
-        let spki_der = key
-            .to_public_key()
-            .to_public_key_der()
-            .map_err(|_| BuilderError::InvalidKey)?
-            .as_bytes()
-            .to_vec();
-        Ok(Self {
-            material: KeyMaterial::Rsa(Box::new(key)),
-            pkcs8_der,
-            spki_der,
-        })
-    }
-
-    pub(crate) fn spki_der(&self) -> &[u8] {
-        &self.spki_der
-    }
-
-    pub(crate) fn pkcs8_der(&self) -> Zeroizing<Vec<u8>> {
-        self.pkcs8_der.clone()
-    }
-
-    pub(crate) fn pkcs8_pem(&self) -> Result<Zeroizing<String>, BuilderError> {
-        pem::encode_zeroizing("PRIVATE KEY", &self.pkcs8_der).map_err(|_| BuilderError::Encoding)
-    }
-
-    pub(crate) fn subject_key_identifier(&self) -> Result<[u8; 20], BuilderError> {
-        subject_key_identifier_for_spki(&self.spki_der)
-    }
-
-    pub(crate) fn signature_algorithm_der(
+    /// Verifies a signature over `message` using the given scheme.
+    ///
+    /// ECDSA signatures use the DER `(r, s)` form. This verifies only the signature.
+    ///
+    /// # Errors
+    /// Returns [`BuilderError::InvalidSignature`] for a malformed or incorrect
+    /// signature or [`BuilderError::UnsupportedAlgorithm`] for an incompatible scheme.
+    pub fn verify_signature(
         &self,
-        hash: Option<SigningHash>,
-        rsa_padding: RsaPadding,
-    ) -> Result<Vec<u8>, BuilderError> {
-        match &self.material {
-            KeyMaterial::Ed25519(_) => {
-                if hash.is_some() {
-                    return Err(BuilderError::UnsupportedHash);
-                }
-                Ok(der::sequence(&der::oid_tlv(ED25519_OID)))
-            }
-            KeyMaterial::P256(_) | KeyMaterial::P384(_) | KeyMaterial::P521(_) => {
-                let hash = hash.unwrap_or(SigningHash::Sha256);
-                let alg_oid = match hash {
-                    SigningHash::Sha256 => OID_ECDSA_SHA256,
-                    SigningHash::Sha384 => OID_ECDSA_SHA384,
-                    SigningHash::Sha512 => OID_ECDSA_SHA512,
-                };
-                Ok(der::sequence(&der::oid(alg_oid)?))
-            }
-            KeyMaterial::Rsa(_) => {
-                let hash = hash.unwrap_or(SigningHash::Sha256);
-                match rsa_padding {
-                    RsaPadding::Pkcs1v15 => {
-                        let alg_oid = match hash {
-                            SigningHash::Sha256 => OID_RSA_SHA256,
-                            SigningHash::Sha384 => OID_RSA_SHA384,
-                            SigningHash::Sha512 => OID_RSA_SHA512,
-                        };
-                        let mut inner = der::oid(alg_oid)?;
-                        inner.extend_from_slice(&der::null());
-                        Ok(der::sequence(&inner))
-                    }
-                    RsaPadding::Pss => encode_rsa_pss_alg_id(hash),
-                }
+        scheme: SignatureScheme,
+        message: &[u8],
+        signature: &[u8],
+    ) -> Result<(), BuilderError> {
+        let kind = scheme.kind();
+        if matches!(
+            (&self.0.material, kind),
+            (
+                PublicMaterial::P256(_) | PublicMaterial::P384(_) | PublicMaterial::P521(_),
+                Kind::Ecdsa(_)
+            )
+        ) {
+            // Bound work and reject noncanonical, trailing or non-der data before the backend.
+            if signature.len() > 141 || wire::document(signature).is_err() {
+                return Err(BuilderError::InvalidSignature);
             }
         }
-    }
-
-    pub(crate) fn sign(
-        &self,
-        tbs_der: &[u8],
-        hash: Option<SigningHash>,
-        rsa_padding: RsaPadding,
-    ) -> Result<Vec<u8>, BuilderError> {
-        match &self.material {
-            KeyMaterial::Ed25519(key) => {
-                if hash.is_some() {
-                    return Err(BuilderError::UnsupportedHash);
-                }
-                Ok(key.sign(tbs_der).to_bytes().to_vec())
+        match (&self.0.material, kind) {
+            (PublicMaterial::Ed25519(key), Kind::Ed25519) => {
+                let sig = ed25519_dalek::Signature::from_slice(signature)
+                    .map_err(|_| BuilderError::InvalidSignature)?;
+                key.verify_strict(message, &sig)
+                    .map_err(|_| BuilderError::InvalidSignature)
             }
-            KeyMaterial::P256(secret) => {
-                let signing = P256SigningKey::from(secret);
-                let digest = hash_bytes(hash.unwrap_or(SigningHash::Sha256), tbs_der);
-                let sig: P256DerSignature = signing
-                    .sign_prehash(&digest)
-                    .map_err(|_| BuilderError::Encoding)?;
-                Ok(sig.to_bytes().to_vec())
+            (PublicMaterial::P256(key), Kind::Ecdsa(hash)) => {
+                let sig = p256::ecdsa::DerSignature::from_bytes(signature)
+                    .map_err(|_| BuilderError::InvalidSignature)?;
+                hash.with_digest(message, |digest| key.verify_prehash(digest, &sig))
+                    .map_err(|_| BuilderError::InvalidSignature)
             }
-            KeyMaterial::P384(secret) => {
-                let signing = P384SigningKey::from(secret);
-                let digest = hash_bytes(hash.unwrap_or(SigningHash::Sha256), tbs_der);
-                let sig: P384DerSignature = signing
-                    .sign_prehash(&digest)
-                    .map_err(|_| BuilderError::Encoding)?;
-                Ok(sig.to_bytes().to_vec())
+            (PublicMaterial::P384(key), Kind::Ecdsa(hash)) => {
+                let sig = p384::ecdsa::DerSignature::from_bytes(signature)
+                    .map_err(|_| BuilderError::InvalidSignature)?;
+                hash.with_digest(message, |digest| key.verify_prehash(digest, &sig))
+                    .map_err(|_| BuilderError::InvalidSignature)
             }
-            KeyMaterial::P521(secret) => {
-                let signing = P521SigningKey::from(secret);
-                let digest = hash_bytes(hash.unwrap_or(SigningHash::Sha256), tbs_der);
-                let sig: P521DerSignature = signing
-                    .sign_prehash(&digest)
-                    .map_err(|_| BuilderError::Encoding)?;
-                Ok(sig.to_bytes().to_vec())
+            (PublicMaterial::P521(key), Kind::Ecdsa(hash)) => {
+                let sig = p521::ecdsa::DerSignature::from_bytes(signature)
+                    .map_err(|_| BuilderError::InvalidSignature)?;
+                hash.with_digest(message, |digest| key.verify_prehash(digest, &sig))
+                    .map_err(|_| BuilderError::InvalidSignature)
             }
-            KeyMaterial::Rsa(key) => {
-                let hash = hash.unwrap_or(SigningHash::Sha256);
-                sign_rsa(key.as_ref(), tbs_der, hash, rsa_padding)
+            (PublicMaterial::Rsa(key), kind @ (Kind::RsaPkcs1(_) | Kind::RsaPss(_))) => {
+                verify_rsa(key, kind, message, signature)
             }
+            _ => Err(BuilderError::UnsupportedAlgorithm),
         }
     }
 }
 
-pub(crate) fn subject_key_identifier_for_spki(spki_der: &[u8]) -> Result<[u8; 20], BuilderError> {
-    let bit_bytes = der::spki_bitstring_bytes(spki_der)?;
-    let digest = Sha256::digest(bit_bytes);
-    let mut ski = [0_u8; 20];
-    ski.copy_from_slice(&digest[..20]);
-    Ok(ski)
+fn key_identifier(bits: &[u8]) -> [u8; 20] {
+    let mut id = [0; 20];
+    id.copy_from_slice(&Sha256::digest(bits)[..20]);
+    id
 }
 
-fn validate_rsa_bits(bits: usize) -> Result<(), BuilderError> {
-    if !(MIN_RSA_BITS..=MAX_RSA_BITS).contains(&bits) || !bits.is_multiple_of(1024) {
+type SpkiFields<'a> = (&'a [u8], Option<crate::der::DerTlv<'a>>, &'a [u8]);
+
+fn spki_fields(der: &[u8]) -> Result<SpkiFields<'_>, BuilderError> {
+    let parse = || {
+        let mut fields = wire::document(der)?.content;
+        let (oid, params) = parse_algorithm_identifier(wire::seq(&mut fields)?)
+            .map_err(|()| crate::der::DerError)?;
+        let bits = wire::bit_bytes(wire::take_any(&mut fields)?)?;
+        wire::finish(fields)?;
+        Ok::<_, crate::der::DerError>((oid, params, bits))
+    };
+    parse().map_err(|_| BuilderError::InvalidKey)
+}
+
+fn import_ec<'a>(
+    curve: &[u8],
+    der: &'a [u8],
+) -> Result<(PrivateMaterial, Option<&'a [u8]>), BuilderError> {
+    // Parse the RFC 5915 fields without deriving the public point just to
+    // check the optional copy. The signing key derives it once below.
+    let fields = || {
+        let mut fields = wire::document(der)?.content;
+        if wire::take(&mut fields, 0, 2, false)?.content != [1] {
+            return Err(crate::der::DerError);
+        }
+        let scalar = wire::take(&mut fields, 0, 4, false)?.content;
+        if fields.first() == Some(&0xa0) {
+            let params = wire::take(&mut fields, 2, 0, true)?.content;
+            if wire::unwrapped(params, 6, false)? != curve {
+                return Err(crate::der::DerError);
+            }
+        }
+        let public = if fields.is_empty() {
+            None
+        } else {
+            let wrapper = wire::take(&mut fields, 2, 1, true)?.content;
+            Some(wire::bit_bytes(
+                crate::der::DerCursor::new(wrapper).read_exact_tlv()?,
+            )?)
+        };
+        wire::finish(fields)?;
+        Ok::<_, crate::der::DerError>((scalar, public))
+    };
+    let (scalar, public) = fields().map_err(|_| BuilderError::InvalidKey)?;
+    let material = match curve {
+        P256_CURVE_OID if scalar.len() == 32 => p256::ecdsa::SigningKey::from_slice(scalar)
+            .ok()
+            .map(PrivateMaterial::P256),
+        P384_CURVE_OID if scalar.len() == 48 => p384::ecdsa::SigningKey::from_slice(scalar)
+            .ok()
+            .map(PrivateMaterial::P384),
+        P521_CURVE_OID if scalar.len() == 66 => p521::ecdsa::SigningKey::from_slice(scalar)
+            .ok()
+            .map(PrivateMaterial::P521),
+        P256_CURVE_OID | P384_CURVE_OID | P521_CURVE_OID => None,
+        _ => return Err(BuilderError::UnsupportedAlgorithm),
+    }
+    .ok_or(BuilderError::InvalidKey)?;
+    Ok((material, public))
+}
+
+fn export_ec(curve: &[u8], secret: &[u8], public: &[u8]) -> Zeroizing<Vec<u8>> {
+    // The largest supported encoding (P-521, uncompressed public point)
+    // uses fewer than 256 bytes. Reserve before copying the scalar.
+    let mut out = Zeroizing::new(Vec::with_capacity(256));
+    write_sequence(&mut out, |out| {
+        write_integer_unsigned(out, &[0]);
+        write_sequence(out, |out| {
+            write_oid(out, EC_OID);
+            write_oid(out, curve);
+        });
+        write_octet_string_with(out, |out| {
+            write_sequence(out, |out| {
+                write_integer_unsigned(out, &[1]);
+                write_octet_string(out, secret);
+                write_constructed(out, 0xa1, |out| write_bit_string(out, public));
+            });
+        });
+    });
+    out
+}
+
+fn rsa_size(bits: usize) -> Result<(), BuilderError> {
+    if !(MIN_RSA_BITS..=MAX_RSA_BITS).contains(&bits) {
         return Err(BuilderError::RsaKeySizeRefused);
     }
     Ok(())
 }
 
-fn hash_bytes(hash: SigningHash, input: &[u8]) -> Vec<u8> {
-    match hash {
-        SigningHash::Sha256 => Sha256::digest(input).to_vec(),
-        SigningHash::Sha384 => Sha384::digest(input).to_vec(),
-        SigningHash::Sha512 => Sha512::digest(input).to_vec(),
+fn rsa_integer<'a>(fields: &mut &'a [u8]) -> Result<&'a [u8], BuilderError> {
+    let value = wire::take_any(fields)
+        .and_then(wire::magnitude)
+        .map_err(|_| BuilderError::InvalidKey)?;
+    if value.is_empty() {
+        return Err(BuilderError::InvalidKey);
     }
+    Ok(value)
 }
 
-fn encode_rsa_pss_alg_id(hash: SigningHash) -> Result<Vec<u8>, BuilderError> {
-    let (hash_oid, salt_len) = match hash {
-        SigningHash::Sha256 => (SHA256_OID, 32_u8),
-        SigningHash::Sha384 => (SHA384_OID, 48_u8),
-        SigningHash::Sha512 => (SHA512_OID, 64_u8),
+fn rsa_modulus<'a>(fields: &mut &'a [u8]) -> Result<(&'a [u8], usize), BuilderError> {
+    let modulus = rsa_integer(fields)?;
+    let bits = modulus.len() * 8 - modulus[0].leading_zeros() as usize;
+    rsa_size(bits)?;
+    if modulus.last().is_none_or(|byte| byte & 1 == 0) {
+        return Err(BuilderError::InvalidKey);
+    }
+    Ok((modulus, bits))
+}
+
+fn rsa_exponent<'a>(fields: &mut &'a [u8]) -> Result<&'a [u8], BuilderError> {
+    let exponent = rsa_integer(fields)?;
+    // Match the backend maximum before allocating a big integer.
+    if exponent.len() > 5
+        || (exponent.len() == 5 && exponent[0] != 1)
+        || exponent == [1]
+        || exponent.last().is_none_or(|byte| byte & 1 == 0)
+    {
+        return Err(BuilderError::InvalidKey);
+    }
+    Ok(exponent)
+}
+
+fn parse_rsa_public(der: &[u8]) -> Result<rsa::PublicKey, BuilderError> {
+    let mut fields = wire::document(der)
+        .map_err(|_| BuilderError::InvalidKey)?
+        .content;
+    let (modulus, _) = rsa_modulus(&mut fields)?;
+    let exponent = rsa_exponent(&mut fields)?;
+    wire::finish(fields).map_err(|_| BuilderError::InvalidKey)?;
+    let uint = |bytes: &[u8]| {
+        let bits = u32::try_from(bytes.len() * 8).map_err(|_| BuilderError::InvalidKey)?;
+        rsa::BoxedUint::from_be_slice(bytes, bits).map_err(|_| BuilderError::InvalidKey)
     };
-    let mut hash_alg_inner = der::oid_tlv(hash_oid);
-    hash_alg_inner.extend_from_slice(&der::null());
-    let hash_alg = der::sequence(&hash_alg_inner);
-
-    let mut mgf1_inner = der::oid(OID_MGF1)?;
-    mgf1_inner.extend_from_slice(&hash_alg);
-    let mgf1 = der::sequence(&mgf1_inner);
-
-    let mut pss_params_inner = Vec::new();
-    pss_params_inner.extend_from_slice(&der::explicit_tag(0, &hash_alg));
-    pss_params_inner.extend_from_slice(&der::explicit_tag(1, &mgf1));
-    pss_params_inner.extend_from_slice(&der::explicit_tag(2, &der::positive_integer(&[salt_len])));
-    let pss_params = der::sequence(&pss_params_inner);
-
-    let mut alg_id = der::oid(OID_RSASSA_PSS)?;
-    alg_id.extend_from_slice(&pss_params);
-    Ok(der::sequence(&alg_id))
+    rsa::PublicKey::new_with_size_limits(
+        uint(modulus)?,
+        uint(exponent)?,
+        MIN_RSA_BITS..=MAX_RSA_BITS,
+    )
+    .map_err(|_| BuilderError::InvalidKey)
 }
 
-fn sign_rsa(
-    key: &rsa::PrivateKey,
-    tbs_der: &[u8],
-    hash: SigningHash,
-    padding: RsaPadding,
-) -> Result<Vec<u8>, BuilderError> {
-    match (padding, hash) {
-        (RsaPadding::Pkcs1v15, SigningHash::Sha256) => {
-            let sk = rsa::pkcs1v15::SigningKey::<Sha256>::new(key.clone());
-            Ok(sk.sign(tbs_der).to_vec())
-        }
-        (RsaPadding::Pkcs1v15, SigningHash::Sha384) => {
-            let sk = rsa::pkcs1v15::SigningKey::<Sha384>::new(key.clone());
-            Ok(sk.sign(tbs_der).to_vec())
-        }
-        (RsaPadding::Pkcs1v15, SigningHash::Sha512) => {
-            let sk = rsa::pkcs1v15::SigningKey::<Sha512>::new(key.clone());
-            Ok(sk.sign(tbs_der).to_vec())
-        }
-        (RsaPadding::Pss, SigningHash::Sha256) => {
-            let sk = rsa::pss::SigningKey::<Sha256>::new(key.clone());
-            sk.try_sign_with_rng(&mut OsRng, tbs_der)
-                .map(|sig| sig.to_vec())
-                .map_err(|_| BuilderError::Encoding)
-        }
-        (RsaPadding::Pss, SigningHash::Sha384) => {
-            let sk = rsa::pss::SigningKey::<Sha384>::new(key.clone());
-            sk.try_sign_with_rng(&mut OsRng, tbs_der)
-                .map(|sig| sig.to_vec())
-                .map_err(|_| BuilderError::Encoding)
-        }
-        (RsaPadding::Pss, SigningHash::Sha512) => {
-            let sk = rsa::pss::SigningKey::<Sha512>::new(key.clone());
-            sk.try_sign_with_rng(&mut OsRng, tbs_der)
-                .map(|sig| sig.to_vec())
-                .map_err(|_| BuilderError::Encoding)
+fn import_rsa(pkcs8: &[u8], pkcs1: &[u8]) -> Result<rsa::PrivateKey, BuilderError> {
+    let mut fields = wire::document(pkcs1)
+        .map_err(|_| BuilderError::InvalidKey)?
+        .content;
+    let version = wire::take(&mut fields, 0, 2, false).map_err(|_| BuilderError::InvalidKey)?;
+    if version.content != [0] {
+        return Err(BuilderError::InvalidKey);
+    }
+    let (_, bits) = rsa_modulus(&mut fields)?;
+    rsa_exponent(&mut fields)?;
+    for width in [
+        bits,
+        bits.div_ceil(2),
+        bits.div_ceil(2),
+        bits.div_ceil(2),
+        bits.div_ceil(2),
+        bits.div_ceil(2),
+    ] {
+        let component = rsa_integer(&mut fields)?;
+        if component.len() * 8 - component[0].leading_zeros() as usize > width {
+            return Err(BuilderError::InvalidKey);
         }
     }
+    wire::finish(fields).map_err(|_| BuilderError::InvalidKey)?;
+    let key = rsa::PrivateKey::from_pkcs8_der(pkcs8).map_err(|_| BuilderError::InvalidKey)?;
+    // The backend recomputes the CRT tuple. Reject (rather than silently repair)
+    // inconsistent encoded components. The SecretDocument wipes on drop.
+    let canonical = key.to_pkcs1_der().map_err(|_| BuilderError::InvalidKey)?;
+    if !bool::from(canonical.as_bytes().ct_eq(pkcs1)) {
+        return Err(BuilderError::InvalidKey);
+    }
+    Ok(key)
+}
+
+macro_rules! with_rsa_padding {
+    ($kind:expr, $message:expr, |$padding:ident, $digest:ident| $op:expr) => {{
+        macro_rules! apply {
+            ($ctor:ty, $hash:ty, $pad:expr) => {{
+                let $padding: $ctor = $pad;
+                let $digest = <$hash>::digest($message);
+                $op
+            }};
+        }
+        match $kind {
+            Kind::RsaPkcs1(Hash::Sha256) => apply!(
+                rsa::Pkcs1v15Sign,
+                Sha256,
+                rsa::Pkcs1v15Sign::new::<Sha256>()
+            ),
+            Kind::RsaPkcs1(Hash::Sha384) => apply!(
+                rsa::Pkcs1v15Sign,
+                Sha384,
+                rsa::Pkcs1v15Sign::new::<Sha384>()
+            ),
+            Kind::RsaPkcs1(Hash::Sha512) => apply!(
+                rsa::Pkcs1v15Sign,
+                Sha512,
+                rsa::Pkcs1v15Sign::new::<Sha512>()
+            ),
+            Kind::RsaPss(Hash::Sha256) => apply!(rsa::Pss<Sha256>, Sha256, rsa::Pss::new()),
+            Kind::RsaPss(Hash::Sha384) => apply!(rsa::Pss<Sha384>, Sha384, rsa::Pss::new()),
+            Kind::RsaPss(Hash::Sha512) => apply!(rsa::Pss<Sha512>, Sha512, rsa::Pss::new()),
+            _ => return Err(BuilderError::UnsupportedAlgorithm),
+        }
+    }};
+}
+
+fn sign_rsa(key: &rsa::PrivateKey, kind: Kind, message: &[u8]) -> Result<Vec<u8>, BuilderError> {
+    with_rsa_padding!(kind, message, |padding, digest| key
+        .sign_with_rng(&mut OsRng, padding, &digest))
+    .map_err(|err| {
+        if err == rsa::Error::Rng {
+            BuilderError::Entropy
+        } else {
+            BuilderError::SigningFailed
+        }
+    })
+}
+
+fn verify_rsa(
+    key: &rsa::PublicKey,
+    kind: Kind,
+    message: &[u8],
+    signature: &[u8],
+) -> Result<(), BuilderError> {
+    if signature.len() != key.size() {
+        return Err(BuilderError::InvalidSignature);
+    }
+    with_rsa_padding!(kind, message, |padding, digest| key
+        .verify(padding, &digest, signature))
+    .map_err(|_| BuilderError::InvalidSignature)
 }

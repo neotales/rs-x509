@@ -2,7 +2,7 @@
 
 use neotales_x509::ssh_cert::{CertificateError, SSH_RSA, SSH_RSA_CERT_V01, parse_certificate};
 use neotales_x509::{
-    CertificateBuilder, DistinguishedName,
+    CertificateBuilder, DistinguishedName, PrivateKey, Validity,
     openssh_cert::{
         CertifiedPublicKey, OpenSshCertKind, OpenSshCertRequest,
         openssh_certificate_to_x509_identity, parse, to_wire, x509_to_openssh_certificate,
@@ -133,13 +133,13 @@ fn public_certificate_parser_rejects_noncanonical_and_negative_rsa_mpints() {
 
 #[test]
 fn legacy_conversion_round_trips_a_high_bit_rsa_modulus() {
-    let key_pair = CertificateBuilder::new()
-        .subject(DistinguishedName::new().common_name("test.example"))
-        .generate_rsa(2048)
-        .unwrap()
-        .build()
-        .unwrap();
-    let der = &key_pair.certificate.der;
+    let key = PrivateKey::generate_rsa(2048).unwrap();
+    let profile = CertificateBuilder::new(
+        DistinguishedName::new().common_name("test.example"),
+        Validity::from_now(time::Duration::days(1)).unwrap(),
+    );
+    let x509 = profile.self_sign(&key).unwrap();
+    let der = x509.as_der();
     let request = OpenSshCertRequest {
         kind: OpenSshCertKind::Host,
         serial: 1,

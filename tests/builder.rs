@@ -1,624 +1,832 @@
-//! Integration tests for [`neotales_x509::CertificateBuilder`].
-#![allow(missing_docs)]
+//! Public PKI API, signature matrix, and issuance policy tests.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::IpAddr;
 
-use ed25519_dalek::{Signature as EdSignature, Verifier as _, VerifyingKey as EdVerifyingKey};
 use neotales_x509::{
-    BuilderError, CertificateBuilder, DistinguishedName, ExtendedKeyUsage, IssuerMaterial,
-    KeyUsage, RsaPadding, SigningHash, SubjectAltName, pem,
+    AccessDescription, BasicConstraints, BuilderError, Certificate, CertificateBuilder,
+    CertificateChain, CertificateRequest, DistinguishedName, ExtendedKeyUsage, Issuer,
+    KeyAlgorithm, KeyUsage, ParsedExtension, PrivateKey, PublicKey, RequestBuilder, SerialNumber,
+    SignatureScheme, SubjectAltName, Validity, pem,
 };
-use p256::ecdsa::{
-    DerSignature as P256DerSignature, VerifyingKey as P256VerifyingKey,
-    signature::hazmat::PrehashVerifier as _,
+use time::{
+    Duration, OffsetDateTime, PlainDateTime,
+    macros::{datetime, offset},
 };
-use rsa::pkcs8::DecodePublicKey as _;
-use sha2::{Digest, Sha256, Sha384, Sha512};
-use time::{Duration, OffsetDateTime};
-use x509_parser::extensions::ParsedExtension;
-use x509_parser::prelude::{FromDer as _, X509Certificate};
+use zeroize::ZeroizeOnDrop;
 
-fn name(input: &str) -> DistinguishedName {
-    DistinguishedName::parse(input).unwrap()
+const START: OffsetDateTime = datetime!(2025-01-01 0:00 UTC);
+const END: OffsetDateTime = datetime!(2030-01-01 0:00 UTC);
+const NOW: OffsetDateTime = datetime!(2025-02-01 0:00 UTC);
+
+fn name(cn: &str) -> DistinguishedName {
+    DistinguishedName::new().common_name(cn)
 }
 
-fn find_ski(cert: &X509Certificate<'_>) -> Option<Vec<u8>> {
-    cert.extensions()
-        .iter()
-        .find_map(|ext| match ext.parsed_extension() {
-            ParsedExtension::SubjectKeyIdentifier(id) => Some(id.0.to_vec()),
-            _ => None,
-        })
+fn dns(host: &str) -> SubjectAltName {
+    SubjectAltName::Dns(host.to_owned())
 }
 
-fn find_aki(cert: &X509Certificate<'_>) -> Option<Vec<u8>> {
-    cert.extensions()
-        .iter()
-        .find_map(|ext| match ext.parsed_extension() {
-            ParsedExtension::AuthorityKeyIdentifier(aki) => {
-                aki.key_identifier.as_ref().map(|k| k.0.to_vec())
-            }
-            _ => None,
-        })
+fn email(mailbox: &str) -> SubjectAltName {
+    SubjectAltName::Email(mailbox.to_owned())
 }
 
-fn verify_cert_sig_with_issuer(child_der: &[u8], issuer_der: &[u8]) {
-    let (_, child) = X509Certificate::from_der(child_der).expect("parse child cert");
-    let (_, issuer) = X509Certificate::from_der(issuer_der).expect("parse issuer cert");
-    let tbs = child.tbs_certificate.as_ref();
-    let sig = child.signature_value.as_ref();
-    let alg = child.signature_algorithm.algorithm.to_id_string();
-    verify_signature_by_oid(issuer.public_key().raw, &alg, tbs, sig);
+fn window() -> Validity {
+    Validity::new(START, END).unwrap()
 }
 
-fn verify_signature_by_oid(spki_der: &[u8], alg_oid: &str, tbs: &[u8], sig: &[u8]) {
-    let (_, spki) =
-        x509_parser::x509::SubjectPublicKeyInfo::from_der(spki_der).expect("parse spki");
-    match alg_oid {
-        "1.3.101.112" => {
-            let key_bytes: [u8; 32] = spki
-                .subject_public_key
-                .as_ref()
-                .try_into()
-                .expect("ed25519 pk len");
-            let vk = EdVerifyingKey::from_bytes(&key_bytes).expect("ed25519 vk");
-            let ed_sig = EdSignature::from_slice(sig).expect("ed25519 sig");
-            vk.verify(tbs, &ed_sig).expect("ed25519 verify");
-        }
-        "1.2.840.10045.4.3.2" => {
-            let vk = P256VerifyingKey::from_sec1_bytes(spki.subject_public_key.as_ref())
-                .expect("p256 vk");
-            let der_sig = P256DerSignature::from_bytes(sig).expect("p256 sig");
-            vk.verify_prehash(&Sha256::digest(tbs), &der_sig)
-                .expect("p256 sha256 verify");
-        }
-        "1.2.840.10045.4.3.3" => {
-            let vk = p384::ecdsa::VerifyingKey::from_sec1_bytes(spki.subject_public_key.as_ref())
-                .expect("p384 vk");
-            let der_sig = p384::ecdsa::DerSignature::from_bytes(sig).expect("p384 sig");
-            p384::ecdsa::signature::hazmat::PrehashVerifier::verify_prehash(
-                &vk,
-                &Sha384::digest(tbs),
-                &der_sig,
-            )
-            .expect("p384 sha384 verify");
-        }
-        "1.2.840.10045.4.3.4" => {
-            let vk = p521::ecdsa::VerifyingKey::from_sec1_bytes(spki.subject_public_key.as_ref())
-                .expect("p521 vk");
-            let der_sig = p521::ecdsa::DerSignature::from_bytes(sig).expect("p521 sig");
-            p521::ecdsa::signature::hazmat::PrehashVerifier::verify_prehash(
-                &vk,
-                &Sha512::digest(tbs),
-                &der_sig,
-            )
-            .expect("p521 sha512 verify");
-        }
-        "1.2.840.113549.1.1.11" => {
-            let pk = rsa::PublicKey::from_public_key_der(spki_der).expect("rsa pk");
-            let vk = rsa::pkcs1v15::VerifyingKey::<Sha256>::new(pk);
-            let s = rsa::pkcs1v15::Signature::try_from(sig).expect("rsa sig");
-            vk.verify(tbs, &s).expect("rsa pkcs1v15 sha256 verify");
-        }
-        "1.2.840.113549.1.1.10" => {
-            let pk = rsa::PublicKey::from_public_key_der(spki_der).expect("rsa pk");
-            let vk = rsa::pss::VerifyingKey::<Sha384>::new(pk);
-            let s = rsa::pss::Signature::try_from(sig).expect("rsa pss sig");
-            vk.verify(tbs, &s).expect("rsa pss sha384 verify");
-        }
-        other => panic!("unexpected signature OID in test: {other}"),
-    }
-}
-
-#[test]
-fn full_pki_chain_ca_intermediate_and_leafs_verify() {
-    let now = OffsetDateTime::now_utc().replace_nanosecond(0).unwrap();
-    let ca_end = now + Duration::days(3650);
-    let mid_end = now + Duration::days(1825);
-    let leaf_end = now + Duration::days(365);
-
-    let ca = CertificateBuilder::new()
-        .subject(name("CN=Example Root CA, O=Neotales, C=US"))
-        .validity(now, ca_end)
-        .ca(Some(1))
-        .key_usage(KeyUsage::KEY_CERT_SIGN | KeyUsage::CRL_SIGN, true)
-        .generate_ed25519()
-        .unwrap()
-        .build()
+fn root(limit: Option<u8>) -> (Issuer, PublicKey) {
+    let key = PrivateKey::generate_ed25519().unwrap();
+    let public = key.public_key();
+    let certificate = CertificateBuilder::intermediate_ca(name("Root"), window(), limit)
+        .self_sign(&key)
         .unwrap();
+    (Issuer::new(certificate, key).unwrap(), public)
+}
 
-    verify_cert_sig_with_issuer(&ca.certificate.der, &ca.certificate.der);
-    let (_, ca_parsed) = X509Certificate::from_der(&ca.certificate.der).unwrap();
-    assert!(ca_parsed.basic_constraints().unwrap().unwrap().value.ca);
-    assert_eq!(
-        ca_parsed
-            .basic_constraints()
-            .unwrap()
-            .unwrap()
-            .value
-            .path_len_constraint,
-        Some(1)
-    );
-    // Root has SKI and no AKI.
-    let ca_ski = find_ski(&ca_parsed).expect("root SKI present");
-    assert!(find_aki(&ca_parsed).is_none());
-
-    let intermediate = CertificateBuilder::new()
-        .subject(name("CN=Example Intermediate, O=Neotales"))
-        .validity(now, mid_end)
-        .ca(Some(0))
-        .key_usage(KeyUsage::KEY_CERT_SIGN | KeyUsage::CRL_SIGN, true)
-        .generate_ecdsa_p256()
-        .unwrap()
-        .issuer(&ca)
-        .unwrap()
-        .build()
+fn check_hierarchy(root_key: PrivateKey, intermediate_key: PrivateKey, scheme: SignatureScheme) {
+    let root_public = root_key.public_key();
+    let root = CertificateBuilder::root_ca(name("Root CA"), window())
+        .signature_scheme(scheme)
+        .self_sign(&root_key)
         .unwrap();
+    assert_eq!(root.signature_scheme(), Some(scheme));
+    root.verify_signature_with(&root_public).unwrap();
+    let root = Issuer::new(root, root_key).unwrap();
 
-    verify_cert_sig_with_issuer(&intermediate.certificate.der, &ca.certificate.der);
-    let (_, mid_parsed) = X509Certificate::from_der(&intermediate.certificate.der).unwrap();
-    assert_eq!(mid_parsed.issuer(), ca_parsed.subject());
-    assert_eq!(find_aki(&mid_parsed).expect("intermediate AKI"), ca_ski);
-    let mid_subject_kid = find_ski(&mid_parsed).expect("intermediate SKI");
-
-    // Server leaf (Ed25519 subject key, signed by P-256 intermediate)
-    let server = CertificateBuilder::new()
-        .subject(name("CN=app.example"))
-        .validity(now, leaf_end)
-        .key_usage(KeyUsage::DIGITAL_SIGNATURE, true)
-        .extended_key_usage(&[ExtendedKeyUsage::ServerAuth], false)
-        .san(&[
-            SubjectAltName::Dns("app.example".into()),
-            SubjectAltName::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST)),
-            SubjectAltName::Ip(IpAddr::V6(Ipv6Addr::LOCALHOST)),
-            SubjectAltName::Email("ops@app.example".into()),
-            SubjectAltName::Uri("https://app.example/id".into()),
-            SubjectAltName::UserPrincipalName("svc@app.example".into()),
-        ])
-        .authority_info_access(
-            &["http://ocsp.example/responder"],
-            &["http://ca.example/intermediate.crt"],
+    let intermediate_public = intermediate_key.public_key();
+    let intermediate = root
+        .issue_at(
+            &CertificateBuilder::intermediate_ca(name("Issuing CA"), window(), Some(0))
+                .signature_scheme(scheme),
+            &intermediate_public,
+            NOW,
         )
-        .certificate_policies(&["1.2.3.4.5"])
-        .extra_extension("1.2.3.4.99", false, vec![0x04, 0x02, 0xaa, 0xbb])
-        .generate_ed25519()
-        .unwrap()
-        .issuer(&intermediate)
-        .unwrap()
-        .build()
         .unwrap();
+    intermediate.verify_signature_with(&root_public).unwrap();
+    assert_eq!(intermediate.issuer_der(), root.certificate().subject_der());
+    assert_eq!(
+        intermediate.authority_key_identifier(),
+        root.certificate().subject_key_identifier()
+    );
 
-    verify_cert_sig_with_issuer(&server.certificate.der, &intermediate.certificate.der);
-    let (_, srv_parsed) = X509Certificate::from_der(&server.certificate.der).unwrap();
-    assert_eq!(find_aki(&srv_parsed).expect("leaf AKI"), mid_subject_kid);
-    assert!(srv_parsed.subject_alternative_name().unwrap().is_some());
+    let request = RequestBuilder::new(name("Signature matrix"))
+        .signature_scheme(scheme)
+        .sign(&intermediate_key)
+        .unwrap();
+    assert_eq!(request.signature_scheme(), Some(scheme));
     assert!(
-        srv_parsed
-            .extended_key_usage()
+        request
+            .verify_signature()
             .unwrap()
-            .unwrap()
-            .value
-            .server_auth
+            .public_key()
+            .same_key(&intermediate_public)
     );
-
-    // Client leaf with P-384 and default end (inherits issuer's not_after)
-    let client = CertificateBuilder::new()
-        .subject(name("CN=client.example"))
-        .not_before(now)
-        .key_usage(KeyUsage::DIGITAL_SIGNATURE, true)
-        .extended_key_usage(&[ExtendedKeyUsage::ClientAuth], false)
-        .generate_ecdsa_p384()
-        .unwrap()
-        .issuer(&intermediate)
-        .unwrap()
-        .build()
-        .unwrap();
-    verify_cert_sig_with_issuer(&client.certificate.der, &intermediate.certificate.der);
-    let (_, cli_parsed) = X509Certificate::from_der(&client.certificate.der).unwrap();
-    assert_eq!(
-        cli_parsed.validity().not_after.timestamp(),
-        mid_end.unix_timestamp()
-    );
-}
-
-#[test]
-fn p384_intermediate_and_p521_code_signing_leaf_verify() {
-    let now = OffsetDateTime::now_utc().replace_nanosecond(0).unwrap();
-    let ca_end = now + Duration::days(3650);
-    let mid_end = now + Duration::days(1825);
-    let leaf_end = now + Duration::days(365);
-
-    let ca = CertificateBuilder::new()
-        .subject(name("CN=P384 Root"))
-        .validity(now, ca_end)
-        .ca(Some(1))
-        .key_usage(KeyUsage::KEY_CERT_SIGN | KeyUsage::CRL_SIGN, true)
-        .signing_hash(SigningHash::Sha384)
-        .generate_ecdsa_p384()
-        .unwrap()
-        .build()
-        .unwrap();
-
-    // Code signing leaf with P-521 signed by P-384 intermediate CA using SHA-384
-    let mid_p384 = CertificateBuilder::new()
-        .subject(name("CN=P384 Intermediate"))
-        .validity(now, mid_end)
-        .ca(Some(0))
-        .signing_hash(SigningHash::Sha384)
-        .generate_ecdsa_p384()
-        .unwrap()
-        .issuer(&ca)
-        .unwrap()
-        .build()
-        .unwrap();
-    verify_cert_sig_with_issuer(&mid_p384.certificate.der, &ca.certificate.der);
-
-    let code_signer = CertificateBuilder::new()
-        .subject(name("CN=Code Signer"))
-        .validity(now, leaf_end)
-        .key_usage(
-            KeyUsage::DIGITAL_SIGNATURE | KeyUsage::CONTENT_COMMITMENT,
-            true,
-        )
-        .extended_key_usage(&[ExtendedKeyUsage::CodeSigning], false)
-        .signing_hash(SigningHash::Sha384)
-        .generate_ecdsa_p521()
-        .unwrap()
-        .issuer(&mid_p384)
-        .unwrap()
-        .build()
-        .unwrap();
-    verify_cert_sig_with_issuer(&code_signer.certificate.der, &mid_p384.certificate.der);
-}
-
-#[test]
-fn rsa_2048_pkcs1_and_pss_and_csr_and_issuer_material() {
-    let rsa_ca = CertificateBuilder::new()
-        .subject(name("CN=RSA CA"))
-        .ca(None)
-        .key_usage(KeyUsage::KEY_CERT_SIGN, true)
-        .rsa_padding(RsaPadding::Pss)
-        .signing_hash(SigningHash::Sha384)
-        .generate_rsa(2048)
-        .unwrap()
-        .build()
-        .unwrap();
-
-    verify_cert_sig_with_issuer(&rsa_ca.certificate.der, &rsa_ca.certificate.der);
-
-    let issuer_material =
-        IssuerMaterial::from_pem(&rsa_ca.certificate.pem, &rsa_ca.private_key.pem).unwrap();
-    let leaf = CertificateBuilder::new()
-        .subject(name("CN=rsa-leaf.example"))
-        .serial(42_u64)
-        .rsa_padding(RsaPadding::Pss)
-        .signing_hash(SigningHash::Sha384)
-        .generate_ed25519()
-        .unwrap()
-        .issuer(&issuer_material)
-        .unwrap()
-        .build()
-        .unwrap();
-    verify_cert_sig_with_issuer(&leaf.certificate.der, &rsa_ca.certificate.der);
-    let (_, leaf_parsed) = X509Certificate::from_der(&leaf.certificate.der).unwrap();
-    assert_eq!(leaf_parsed.raw_serial(), &[42]);
-
-    // PKCS#10 CSR test (PEM label CERTIFICATE REQUEST, no private key, verified signature)
-    let csr = CertificateBuilder::new()
-        .san(&[SubjectAltName::Dns("csr.example".into())])
-        .extended_key_usage(&[ExtendedKeyUsage::ServerAuth], false)
-        .generate_ecdsa_p256()
-        .unwrap()
-        .subject(name("CN=csr.example"))
-        .build_request()
-        .unwrap();
-    let csr_der = pem::decode_der(&csr.pem, "CERTIFICATE REQUEST").unwrap();
-    assert_eq!(csr_der, csr.der);
-    assert!(!csr.pem.contains("PRIVATE KEY"));
-    let (_, parsed_csr) =
-        x509_parser::certification_request::X509CertificationRequest::from_der(&csr.der).unwrap();
-    verify_signature_by_oid(
-        parsed_csr.certification_request_info.subject_pki.raw,
-        &parsed_csr.signature_algorithm.algorithm.to_id_string(),
-        parsed_csr.certification_request_info.raw,
-        parsed_csr.signature_value.as_ref(),
-    );
-}
-
-#[test]
-fn setters_replace_and_clear_and_private_key_debug_is_redacted() {
-    let cert = CertificateBuilder::new()
-        .subject(name("CN=First"))
-        .subject(name("CN=Second"))
-        .san(&[SubjectAltName::Dns("old.example".into())])
-        .san(&[])
-        .extended_key_usage(&[ExtendedKeyUsage::ServerAuth], true)
-        .extended_key_usage(&[], false)
-        .extra_extension("1.2.3.99.1", false, vec![0x05, 0x00])
-        .extra_extension("1.2.3.99.1", true, vec![0x01, 0x01, 0xff])
-        .generate_rsa(1024)
-        .unwrap()
-        // Replaced by valid Ed25519 key call before build.
-        .generate_ed25519()
-        .unwrap()
-        .build()
-        .unwrap();
-
-    let dbg = format!("{cert:?}");
-    assert!(dbg.contains("[REDACTED]"));
-    assert!(!dbg.contains("BEGIN PRIVATE KEY"));
-
-    let (_, parsed) = X509Certificate::from_der(&cert.certificate.der).unwrap();
-    assert_eq!(parsed.subject().to_string(), "CN=Second");
-    assert!(parsed.subject_alternative_name().unwrap().is_none());
-    assert!(parsed.extended_key_usage().unwrap().is_none());
-    let custom = parsed
-        .extensions()
-        .iter()
-        .find(|ext| ext.oid.to_id_string() == "1.2.3.99.1")
-        .expect("custom ext kept");
-    assert!(custom.critical);
-    assert_eq!(custom.value, &[0x01, 0x01, 0xff]);
-}
-
-#[test]
-fn rejects_noncanonical_and_reserved_extension_oids_before_signing() {
-    for (oid, error) in [
-        ("2.5.29.19", BuilderError::ReservedExtensionOid),
-        ("2.5.29.019", BuilderError::InvalidOid),
-        ("2.5.29.+19", BuilderError::InvalidOid),
-        ("1.2.3.099.1", BuilderError::InvalidOid),
+    let intermediate = Issuer::new(intermediate, intermediate_key).unwrap();
+    let leaf_key = PrivateKey::generate_ed25519().unwrap();
+    for (profile, purpose) in [
+        (
+            CertificateBuilder::tls_server(
+                name("service.example"),
+                vec![dns("service.example")],
+                window(),
+            ),
+            ExtendedKeyUsage::ServerAuth,
+        ),
+        (
+            CertificateBuilder::tls_client(name("TLS client"), window()),
+            ExtendedKeyUsage::ClientAuth,
+        ),
+        (
+            CertificateBuilder::code_signing(name("Code signer"), window()),
+            ExtendedKeyUsage::CodeSigning,
+        ),
+        (
+            CertificateBuilder::email(name("Email signer"), email("alice@example.test"), window()),
+            ExtendedKeyUsage::EmailProtection,
+        ),
     ] {
-        let builder = || {
-            CertificateBuilder::new()
-                .subject(name("CN=Leaf"))
-                .extra_extension(oid, true, [0x30, 0x00])
-                .generate_ed25519()
+        let leaf = intermediate
+            .issue_at(
+                &profile.signature_scheme(scheme),
+                &leaf_key.public_key(),
+                NOW,
+            )
+            .unwrap();
+        assert_eq!(leaf.signature_scheme(), Some(scheme));
+        leaf.verify_signature_with(&intermediate.public_key())
+            .unwrap();
+        assert_eq!(
+            leaf.verify_signature_with(&root_public),
+            Err(BuilderError::InvalidSignature)
+        );
+        assert_eq!(
+            leaf.authority_key_identifier(),
+            intermediate.certificate().subject_key_identifier()
+        );
+        assert_eq!(leaf.key_usage(), Some(KeyUsage::DIGITAL_SIGNATURE));
+        assert_eq!(leaf.extended_key_usage(), [purpose]);
+        assert!(!leaf.basic_constraints().unwrap().is_ca);
+        assert!(leaf.public_key().unwrap().same_key(&leaf_key.public_key()));
+    }
+}
+
+#[test]
+fn ed25519_and_all_nist_curves_sign_three_level_hierarchies() {
+    for (algorithm, scheme) in [
+        (KeyAlgorithm::Ed25519, SignatureScheme::Ed25519),
+        (KeyAlgorithm::EcdsaP256, SignatureScheme::EcdsaSha256),
+        (KeyAlgorithm::EcdsaP384, SignatureScheme::EcdsaSha384),
+        (KeyAlgorithm::EcdsaP521, SignatureScheme::EcdsaSha512),
+    ] {
+        let key = PrivateKey::generate(algorithm).unwrap();
+        assert_eq!(key.algorithm(), algorithm);
+        assert_eq!(key.default_signature_scheme(), scheme);
+        let reloaded = PrivateKey::from_pkcs8_pem(&key.to_pkcs8_pem().unwrap()).unwrap();
+        assert!(key.public_key().same_key(&reloaded.public_key()));
+        let public = PublicKey::from_spki_pem(&key.public_key().to_spki_pem().unwrap()).unwrap();
+        assert_eq!(key.public_key(), public);
+        check_hierarchy(key, PrivateKey::generate(algorithm).unwrap(), scheme);
+    }
+}
+
+#[test]
+fn all_six_rsa_schemes_sign_three_level_hierarchies() {
+    let root = PrivateKey::generate_rsa(2048).unwrap();
+    let intermediate = PrivateKey::generate_rsa(2048).unwrap();
+    assert_eq!(root.algorithm(), KeyAlgorithm::Rsa { bits: 2048 });
+    assert_eq!(
+        root.default_signature_scheme(),
+        SignatureScheme::RsaPkcs1Sha256
+    );
+    let root_der = root.to_pkcs8_der().unwrap();
+    let intermediate_pem = intermediate.to_pkcs8_pem().unwrap();
+    for scheme in [
+        SignatureScheme::RsaPkcs1Sha256,
+        SignatureScheme::RsaPkcs1Sha384,
+        SignatureScheme::RsaPkcs1Sha512,
+        SignatureScheme::RsaPssSha256,
+        SignatureScheme::RsaPssSha384,
+        SignatureScheme::RsaPssSha512,
+    ] {
+        check_hierarchy(
+            PrivateKey::from_pkcs8_der(&root_der).unwrap(),
+            PrivateKey::from_pkcs8_pem(&intermediate_pem).unwrap(),
+            scheme,
+        );
+    }
+}
+
+#[test]
+fn proof_of_possession_does_not_authorize_requested_fields() {
+    let key = PrivateKey::generate_ed25519().unwrap();
+    let ca_public = key.public_key();
+    let validity = Validity::from_start_and_duration(
+        OffsetDateTime::now_utc() - Duration::minutes(1),
+        Duration::days(1),
+    )
+    .unwrap();
+    let cert = CertificateBuilder::root_ca(name("Enrollment CA"), validity)
+        .self_sign(&key)
+        .unwrap();
+    let ca = Issuer::new(cert, key).unwrap();
+    let request_profile = RequestBuilder::new(name("Unapproved name"))
+        .add_san(dns("unapproved.example"))
+        .key_usage(KeyUsage::KEY_CERT_SIGN)
+        .extended_key_usage([ExtendedKeyUsage::CodeSigning])
+        .extra_extension("1.2.3.4", true, [5, 0])
+        .unwrap();
+    let subject_key = PrivateKey::generate_p256().unwrap();
+    let request = request_profile.sign(&subject_key).unwrap();
+    let (generated, generated_key) = request_profile
+        .generate_and_sign(KeyAlgorithm::EcdsaP521)
+        .unwrap();
+    let approved = CertificateBuilder::tls_server(
+        name("Approved name"),
+        vec![dns("approved.example")],
+        validity,
+    );
+    for (request, key) in [(request, subject_key), (generated, generated_key)] {
+        let parsed = CertificateRequest::from_pem(&request.to_pem().unwrap()).unwrap();
+        assert_eq!(parsed, request);
+        assert!(!parsed.has_challenge_password());
+        let mut trailing = parsed.as_der().to_vec();
+        trailing.push(0);
+        assert_eq!(
+            CertificateRequest::from_der(&trailing),
+            Err(BuilderError::InvalidRequest)
+        );
+        let mut changed = parsed.as_der().to_vec();
+        let start = changed
+            .windows(b"Unapproved name".len())
+            .position(|w| w == b"Unapproved name")
+            .unwrap();
+        changed[start] ^= 1; // Leave the encoding and signature intact; change signed request info.
+        assert_eq!(
+            CertificateRequest::from_der(&changed)
                 .unwrap()
-        };
-        assert_eq!(builder().build().unwrap_err(), error);
-        assert_eq!(builder().build_request().unwrap_err(), error);
+                .verify_signature(),
+            Err(BuilderError::InvalidSignature),
+        );
+        let verified = parsed.verify_signature().unwrap();
+        assert_eq!(verified.request(), &request);
+        assert_eq!(verified.subject_der(), request.subject_der());
+        assert_eq!(verified.subject().unwrap(), name("Unapproved name"));
+        assert_eq!(verified.requested_sans(), [dns("unapproved.example")]);
+        assert_eq!(
+            verified.requested_key_usage(),
+            Some(KeyUsage::KEY_CERT_SIGN)
+        );
+        assert_eq!(
+            verified.requested_extended_key_usage(),
+            [ExtendedKeyUsage::CodeSigning]
+        );
+        assert!(
+            verified
+                .requested_extensions()
+                .iter()
+                .any(|ext| ext.oid == "1.2.3.4" && ext.critical)
+        );
+        assert!(verified.public_key().same_key(&key.public_key()));
+        let issued = ca.issue_request(&verified, &approved).unwrap();
+        issued.verify_signature_with(&ca_public).unwrap();
+        assert_eq!(issued.subject().unwrap(), name("Approved name"));
+        assert_eq!(issued.subject_alt_names(), [dns("approved.example")]);
+        assert_eq!(issued.key_usage(), Some(KeyUsage::DIGITAL_SIGNATURE));
+        assert_eq!(issued.extended_key_usage(), [ExtendedKeyUsage::ServerAuth]);
+        assert!(issued.extensions().iter().all(|ext| ext.oid != "1.2.3.4"));
+        assert_eq!(
+            issued.subject_public_key_info_der(),
+            key.public_key().as_spki_der()
+        );
+        assert_eq!(verified.into_request().into_der(), request.into_der());
+    }
+}
+
+#[test]
+fn certificate_inspection_round_trips_typed_and_raw_fields() {
+    let (root, _) = root(None);
+    let mid_key = PrivateKey::generate_p384().unwrap();
+    let mid = root
+        .issue_at(
+            &CertificateBuilder::intermediate_ca(name("Intermediate"), window(), Some(0)),
+            &mid_key.public_key(),
+            NOW,
+        )
+        .unwrap();
+    let mid = Issuer::from_pem(&mid.to_pem().unwrap(), &mid_key.to_pkcs8_pem().unwrap()).unwrap();
+    assert_eq!(mid.path_len_constraint(), Some(0));
+    let subject = DistinguishedName::parse(r"CN=One\, Two, O=Example, C=US, DC=example").unwrap();
+    let key = PrivateKey::generate_ed25519().unwrap().public_key();
+    let sans = vec![
+        dns("*.example.test"),
+        email("alice@example.test"),
+        SubjectAltName::Ip("127.0.0.1".parse::<IpAddr>().unwrap()),
+        SubjectAltName::Ip("2001:db8::1".parse().unwrap()),
+        SubjectAltName::Uri("https://[2001:db8::2]:8080/path%20component?a=b#c".into()),
+        SubjectAltName::UserPrincipalName("álîçé@example.test".into()),
+    ];
+    let serial = SerialNumber::from_be_bytes(&[0, 0, 0xff, 0x42]).unwrap();
+    let aia = AccessDescription {
+        method_oid: "1.2.3.45".into(),
+        location_uri: "ldap://pki.example/cert".into(),
+    };
+    let crl = ["https://pki.example/one.crl", "http://pki.example/two.crl"];
+    let eku = [
+        ExtendedKeyUsage::ServerAuth,
+        ExtendedKeyUsage::Oid("1.2.3.45".into()),
+    ];
+    let builder = CertificateBuilder::tls_server(subject.clone(), sans.clone(), window())
+        .serial(serial.clone())
+        .extended_key_usage(eku.clone())
+        .authority_info_access([aia.clone()])
+        .add_aia_ocsp("http://pki.example/ocsp")
+        .add_aia_ca_issuers("http://pki.example/issuer.cer")
+        .crl_distribution_points([crl[0]])
+        .add_crl_distribution_point(crl[1])
+        .certificate_policies(["1.2.3.6", "2.999.10"])
+        .extra_extension("1.2.3.101", false, [5, 0])
+        .unwrap()
+        .extra_extension("1.2.3.100", false, [5, 0])
+        .unwrap()
+        .extra_extension("1.2.3.100", true, [4, 1, 42])
+        .unwrap();
+    let issued = mid.issue_at(&builder, &key, NOW).unwrap();
+    let leaf = Certificate::from_pem(&issued.to_pem().unwrap()).unwrap();
+    assert_eq!(issued, leaf);
+    assert_eq!(leaf.version(), 3);
+    assert_eq!(leaf.serial_number(), serial);
+    assert_eq!(leaf.signature_algorithm_oid(), "1.2.840.10045.4.3.3");
+    assert_eq!(leaf.subject().unwrap(), subject);
+    assert_eq!(leaf.issuer().unwrap(), name("Intermediate"));
+    assert_eq!(leaf.issuer_der(), mid.certificate().subject_der());
+    assert_eq!(leaf.validity(), window());
+    assert_eq!(leaf.public_key().unwrap(), key);
+    assert_eq!(
+        leaf.basic_constraints(),
+        Some(BasicConstraints {
+            is_ca: false,
+            path_len: None,
+            critical: false
+        })
+    );
+    assert_eq!(leaf.key_usage(), Some(KeyUsage::DIGITAL_SIGNATURE));
+    assert_eq!(leaf.extended_key_usage(), eku);
+    assert_eq!(leaf.subject_alt_names(), sans);
+    assert_eq!(
+        leaf.subject_key_identifier(),
+        Some(key.key_identifier().to_vec())
+    );
+    assert_eq!(
+        leaf.authority_key_identifier(),
+        mid.certificate().subject_key_identifier()
+    );
+    let access = leaf.authority_info_access();
+    assert_eq!(access[0], aia);
+    assert_eq!(access[1].location_uri, "http://pki.example/ocsp");
+    assert_eq!(access[2].location_uri, "http://pki.example/issuer.cer");
+    assert_eq!(leaf.crl_distribution_points(), crl);
+    let extensions = leaf.extensions();
+    assert_eq!(
+        &extensions[extensions.len() - 2..],
+        [
+            ParsedExtension {
+                oid: "1.2.3.100".into(),
+                critical: true,
+                value_der: vec![4, 1, 42]
+            },
+            ParsedExtension {
+                oid: "1.2.3.101".into(),
+                critical: false,
+                value_der: vec![5, 0]
+            },
+        ]
+    );
+    assert!(extensions.iter().any(|ext| ext.oid == "2.5.29.32"));
+    leaf.verify_signature_with(&mid.public_key()).unwrap();
+    assert_eq!(issued.into_der(), leaf.into_der());
+}
+
+#[test]
+fn leaf_first_pem_bundle_preserves_order_without_validating_a_path() {
+    let key = PrivateKey::generate_ed25519().unwrap();
+    let cert = |cn| {
+        CertificateBuilder::new(name(cn), window())
+            .self_sign(&key)
+            .unwrap()
+    };
+    let leaf = cert("leaf");
+    // The other entries aren't issuers: this tests transport, not trust.
+    let bundle = CertificateChain::new(vec![leaf.clone(), cert("middle"), cert("end")]).unwrap();
+
+    assert_eq!(bundle.len(), 3);
+    assert!(!bundle.is_empty());
+    assert_eq!(bundle.leaf(), &leaf);
+    assert_eq!(bundle.intermediates(), &bundle.as_slice()[1..]);
+    let pem = bundle.to_pem().unwrap();
+    assert!(Certificate::from_pem(&pem).is_err());
+    assert_eq!(
+        CertificateChain::from_pem(&pem).unwrap().into_vec(),
+        bundle.into_vec()
+    );
+    assert_eq!(
+        CertificateChain::new(Vec::new()),
+        Err(BuilderError::EmptyChain)
+    );
+}
+
+#[test]
+fn only_issued_leaves_can_have_an_empty_subject_with_critical_san() {
+    let (issuer, public) = root(None);
+    let key = PrivateKey::generate_ed25519().unwrap();
+    let profile = CertificateBuilder::empty_subject(window()).san([dns("only-san.example")]);
+    let cert = issuer.issue_at(&profile, &key.public_key(), NOW).unwrap();
+    assert!(cert.subject().unwrap().is_empty());
+    assert_eq!(cert.subject_der(), [0x30, 0]);
+    assert!(
+        cert.extensions()
+            .iter()
+            .any(|ext| ext.oid == "2.5.29.17" && ext.critical)
+    );
+    cert.verify_signature_with(&public).unwrap();
+    assert_eq!(profile.self_sign(&key), Err(BuilderError::MissingSubject)); // Issuer DN cannot be empty.
+    assert_eq!(
+        issuer.issue_at(
+            &CertificateBuilder::empty_subject(window()),
+            &key.public_key(),
+            NOW
+        ),
+        Err(BuilderError::MissingSubject),
+    );
+    assert_eq!(
+        issuer.issue_at(
+            &CertificateBuilder::root_ca(DistinguishedName::new(), window())
+                .san([dns("not-a-ca.example")]),
+            &key.public_key(),
+            NOW
+        ),
+        Err(BuilderError::MissingSubject),
+    );
+    assert_eq!(
+        RequestBuilder::empty_subject().sign(&key),
+        Err(BuilderError::MissingSubject)
+    );
+    let request = RequestBuilder::empty_subject()
+        .san([dns("only-san.example")])
+        .sign(&key)
+        .unwrap()
+        .verify_signature()
+        .unwrap();
+    assert!(request.subject().unwrap().is_empty());
+    assert!(
+        issuer
+            .issue_request_at(&request, &profile, NOW)
+            .unwrap()
+            .subject()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn checked_validity_and_serial_boundaries() {
+    let interval = Validity::new(
+        datetime!(2025-01-01 01:00:00.900 +01:00),
+        datetime!(2025-01-01 0:00:01.900 UTC),
+    )
+    .unwrap();
+    assert_eq!(interval.not_before(), START);
+    assert_eq!(interval.not_after(), START + Duration::seconds(1));
+    assert!(interval.contains(interval.not_before()));
+    assert!(interval.contains(interval.not_after()));
+    assert!(!interval.contains(interval.not_after() + Duration::nanoseconds(1)));
+    assert_eq!(
+        Validity::new(START, START + Duration::nanoseconds(999)),
+        Err(BuilderError::EndNotAfterStart)
+    );
+    assert_eq!(
+        Validity::new(END, START),
+        Err(BuilderError::EndNotAfterStart)
+    );
+    assert_eq!(
+        Validity::new(START, PlainDateTime::MAX.assume_offset(offset!(-1))),
+        Err(BuilderError::InvalidValidity)
+    );
+    assert_eq!(
+        Validity::new(PlainDateTime::MIN.assume_offset(offset!(+1)), END),
+        Err(BuilderError::InvalidValidity)
+    );
+    assert_eq!(
+        Validity::from_start_and_duration(PlainDateTime::MAX.assume_utc(), Duration::days(1)),
+        Err(BuilderError::InvalidValidity)
+    );
+    assert_eq!(
+        Validity::from_now(Duration::MAX),
+        Err(BuilderError::InvalidValidity)
+    );
+    let time_key = PrivateKey::generate_ed25519().unwrap();
+    let crossing = Validity::new(
+        datetime!(2049-12-31 23:59:59 UTC),
+        datetime!(2050-01-01 0:00 UTC),
+    )
+    .unwrap();
+    let cert = CertificateBuilder::new(name("Time encoding"), crossing)
+        .self_sign(&time_key)
+        .unwrap();
+    assert_eq!(cert.validity(), crossing);
+    assert!(cert.as_der().windows(15).any(|w| w == b"20500101000000Z"));
+    assert!(cert.as_der().windows(13).any(|w| w == b"491231235959Z"));
+
+    assert_eq!(SerialNumber::from_u64(0), Err(BuilderError::InvalidSerial));
+    assert_eq!(
+        SerialNumber::from_be_bytes(&[0; 20]),
+        Err(BuilderError::InvalidSerial)
+    );
+    assert_eq!(
+        SerialNumber::from_be_bytes(&[0x80; 20]),
+        Err(BuilderError::InvalidSerial)
+    );
+    assert_eq!(
+        SerialNumber::from_be_bytes(&[0x7f; 21]),
+        Err(BuilderError::InvalidSerial)
+    );
+    assert_eq!(
+        SerialNumber::from_be_bytes(&[0x80; 19])
+            .unwrap()
+            .as_be_bytes(),
+        &[0x80; 19]
+    );
+    assert_eq!(
+        SerialNumber::from_be_bytes(&[0x7f; 20])
+            .unwrap()
+            .as_be_bytes(),
+        &[0x7f; 20]
+    );
+    assert_eq!(
+        SerialNumber::from_u64(u64::MAX).unwrap().as_be_bytes(),
+        &[0xff; 8]
+    );
+    for _ in 0..8 {
+        let serial = SerialNumber::random().unwrap();
+        assert!(serial.as_be_bytes().iter().any(|&b| b != 0));
+        assert!(serial.as_be_bytes().len() < 16 || serial.as_be_bytes()[0] < 0x80);
+    }
+}
+
+#[test]
+fn issuer_enforces_clock_window_path_budget_and_matching_key() {
+    let (issuer, public) = root(Some(1));
+    let unlimited = CertificateBuilder::intermediate_ca(name("Child"), window(), None);
+    let too_deep = CertificateBuilder::intermediate_ca(name("Child"), window(), Some(1));
+    let allowed = CertificateBuilder::intermediate_ca(name("Child"), window(), Some(0));
+    let key = PrivateKey::generate_ed25519().unwrap();
+    for profile in [&unlimited, &too_deep] {
+        assert_eq!(
+            issuer.issue_at(profile, &key.public_key(), NOW),
+            Err(BuilderError::PathLenExceeded)
+        );
+    }
+    let child = issuer.issue_at(&allowed, &key.public_key(), END).unwrap();
+    child.verify_signature_with(&public).unwrap();
+    assert_eq!(
+        Issuer::new(child.clone(), PrivateKey::generate_ed25519().unwrap()).unwrap_err(),
+        BuilderError::KeyMismatch
+    );
+    let child = Issuer::new(child, key).unwrap();
+    assert_eq!(
+        child.issue_at(&allowed, &public, NOW),
+        Err(BuilderError::PathLenExceeded)
+    );
+    assert_eq!(
+        issuer.issue_at(&allowed, &public, END + Duration::nanoseconds(1)),
+        Err(BuilderError::IssuerExpired)
+    );
+    assert_eq!(
+        issuer.issue_at(&allowed, &public, START - Duration::seconds(1)),
+        Err(BuilderError::IssuerExpired)
+    );
+    let outside = Validity::new(START, END + Duration::days(1)).unwrap();
+    let exceeds = CertificateBuilder::new(name("Past issuer"), outside);
+    assert_eq!(
+        issuer.issue_at(&exceeds, &public, NOW),
+        Err(BuilderError::ValidityExceedsIssuer)
+    );
+
+    let historic = Validity::new(
+        datetime!(2000-01-01 0:00 UTC),
+        datetime!(2001-01-01 0:00 UTC),
+    )
+    .unwrap();
+    let key = PrivateKey::generate_ed25519().unwrap();
+    let old = CertificateBuilder::root_ca(name("Old CA"), historic)
+        .self_sign(&key)
+        .unwrap();
+    let old = Issuer::new(old, key).unwrap();
+    assert_eq!(
+        old.issue(
+            &CertificateBuilder::new(name("Historical leaf"), historic),
+            &public
+        ),
+        Err(BuilderError::IssuerExpired)
+    );
+}
+
+#[test]
+fn rejects_contradictory_constraints_and_key_usages() {
+    let key = PrivateKey::generate_ed25519().unwrap();
+    for usage in [
+        KeyUsage::KEY_CERT_SIGN,
+        KeyUsage::ENCIPHER_ONLY,
+        KeyUsage::DECIPHER_ONLY,
+        KeyUsage::KEY_ENCIPHERMENT,
+        KeyUsage::DATA_ENCIPHERMENT,
+        KeyUsage::KEY_AGREEMENT,
+    ] {
+        assert_eq!(
+            CertificateBuilder::new(name("Leaf"), window())
+                .key_usage(usage)
+                .self_sign(&key),
+            Err(BuilderError::InvalidKeyUsage)
+        );
     }
     assert_eq!(
-        CertificateBuilder::new()
-            .subject(name("CN=Leaf"))
-            .extra_extension("1.2.3.99.1", false, [0x05, 0x00, 0x05, 0x00])
-            .generate_ed25519()
-            .unwrap()
-            .build()
-            .unwrap_err(),
-        BuilderError::Encoding,
-    );
-}
-
-#[test]
-fn builder_enforces_all_typed_error_variants() {
-    let now = OffsetDateTime::now_utc().replace_nanosecond(0).unwrap();
-    let end = now + Duration::days(30);
-
-    assert_eq!(
-        CertificateBuilder::new()
-            .generate_ed25519()
-            .unwrap()
-            .build()
-            .unwrap_err(),
-        BuilderError::MissingSubject
+        CertificateBuilder::new(name("CA"), window())
+            .ca_with_path_len(None)
+            .self_sign(&key),
+        Err(BuilderError::InvalidKeyUsage)
     );
     assert_eq!(
-        CertificateBuilder::new()
-            .subject(name("CN=NoKey"))
-            .build()
-            .unwrap_err(),
-        BuilderError::MissingKey
+        CertificateBuilder::root_ca(name("CA"), window())
+            .basic_constraints(BasicConstraints {
+                is_ca: true,
+                path_len: None,
+                critical: false
+            })
+            .self_sign(&key),
+        Err(BuilderError::InvalidBasicConstraints),
     );
     assert_eq!(
-        CertificateBuilder::new()
-            .subject(name("CN=BadDates"))
-            .validity(end, now)
-            .generate_ed25519()
-            .unwrap()
-            .build()
-            .unwrap_err(),
-        BuilderError::EndNotAfterStart
+        CertificateBuilder::new(name("Leaf"), window())
+            .basic_constraints(BasicConstraints {
+                is_ca: false,
+                path_len: Some(0),
+                critical: true
+            })
+            .self_sign(&key),
+        Err(BuilderError::PathLenWithoutCa),
     );
-    assert_eq!(
-        CertificateBuilder::new()
-            .subject(name("CN=PathLenNoCa"))
-            .path_len(Some(0))
-            .generate_ed25519()
-            .unwrap()
-            .build()
-            .unwrap_err(),
-        BuilderError::PathLenWithoutCa
-    );
-    assert_eq!(
-        CertificateBuilder::new()
-            .subject(name("CN=SmallRsa"))
-            .generate_rsa(1024)
-            .unwrap()
-            .build()
-            .unwrap_err(),
-        BuilderError::RsaKeySizeRefused
-    );
-    assert_eq!(
-        CertificateBuilder::new()
-            .subject(name("CN=BadSerialZero"))
-            .serial(0_u32)
-            .generate_ed25519()
-            .unwrap()
-            .build()
-            .unwrap_err(),
-        BuilderError::InvalidSerial
-    );
-    assert_eq!(
-        CertificateBuilder::new()
-            .subject(name("CN=BadSerialHighBit"))
-            .serial(&[0x80_u8, 0x01][..])
-            .generate_ed25519()
-            .unwrap()
-            .build()
-            .unwrap_err(),
-        BuilderError::InvalidSerial
-    );
-    assert_eq!(
-        CertificateBuilder::new()
-            .subject(name("CN=EdHash"))
-            .signing_hash(SigningHash::Sha512)
-            .generate_ed25519()
-            .unwrap()
-            .build()
-            .unwrap_err(),
-        BuilderError::UnsupportedHash
-    );
-    assert_eq!(
-        CertificateBuilder::new()
-            .subject(name("CN=Reserved"))
-            .extra_extension("2.5.29.17", false, vec![0x30, 0x00])
-            .generate_ed25519()
-            .unwrap()
-            .build()
-            .unwrap_err(),
-        BuilderError::ReservedExtensionOid
-    );
-
-    // Unsupported/refused EC curve in PKCS#8 (secp256k1 OID 1.3.132.0.10):
-    // minimal valid PKCS#8 wrapper with EC public key + secp256k1 curve OID
-    let secp256k1_pkcs8 = vec![
-        0x30, 0x17, 0x02, 0x01, 0x00, 0x30, 0x10, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02,
-        0x01, 0x06, 0x05, 0x2b, 0x81, 0x04, 0x00, 0x0a, 0x04, 0x00,
-    ];
-    assert_eq!(
-        CertificateBuilder::new()
-            .subject(name("CN=Secp256k1"))
-            .private_key_pkcs8_der(&secp256k1_pkcs8)
-            .unwrap()
-            .build()
-            .unwrap_err(),
-        BuilderError::CurveRefused
-    );
-}
-
-#[test]
-fn builder_enforces_issuer_policy_errors() {
-    let now = OffsetDateTime::now_utc().replace_nanosecond(0).unwrap();
-    let end = now + Duration::days(30);
-
-    // Issuer policy errors:
-    let non_ca = CertificateBuilder::new()
-        .subject(name("CN=NotCA"))
-        .validity(now, end)
-        .generate_ed25519()
-        .unwrap()
-        .build()
+    let leaf = CertificateBuilder::new(name("Leaf"), window())
+        .self_sign(&key)
         .unwrap();
     assert_eq!(
-        CertificateBuilder::new()
-            .subject(name("CN=UnderLeaf"))
-            .validity(now, end)
-            .generate_ed25519()
-            .unwrap()
-            .issuer(&non_ca)
-            .unwrap()
-            .build()
-            .unwrap_err(),
+        Issuer::new(leaf, key).unwrap_err(),
         BuilderError::IssuerNotCa
     );
+}
 
-    let ca_without_cert_sign = CertificateBuilder::new()
-        .subject(name("CN=NoCertSignCA"))
-        .validity(now, end)
-        .ca(Some(1))
-        .key_usage(KeyUsage::CRL_SIGN, true)
-        .generate_ed25519()
-        .unwrap()
-        .build()
-        .unwrap();
+#[test]
+fn rejects_reserved_or_noncanonical_oids_and_malformed_extension_values() {
+    let leaf = || CertificateBuilder::new(name("Leaf"), window());
+    let key = PrivateKey::generate_ed25519().unwrap();
+    for oid in [
+        "2.5.29.19",
+        "2.5.29.15",
+        "2.5.29.37",
+        "2.5.29.17",
+        "2.5.29.14",
+        "2.5.29.35",
+        "1.3.6.1.5.5.7.1.1",
+        "2.5.29.32",
+        "2.5.29.31",
+    ] {
+        assert_eq!(
+            leaf().extra_extension(oid, true, [5, 0]).unwrap_err(),
+            BuilderError::ReservedExtensionOid
+        );
+    }
+    for oid in ["2.5.29.019", "2.05.29.19", "1.2.+3", "1.2.٣", "1.02.3.4"] {
+        assert_eq!(
+            leaf().extra_extension(oid, true, [5, 0]).unwrap_err(),
+            BuilderError::InvalidOid
+        );
+        assert_eq!(
+            leaf().certificate_policies([oid]).self_sign(&key),
+            Err(BuilderError::InvalidOid)
+        );
+        assert_eq!(
+            leaf()
+                .extended_key_usage([ExtendedKeyUsage::Oid(oid.into())])
+                .self_sign(&key),
+            Err(BuilderError::InvalidOid)
+        );
+        let aia = AccessDescription {
+            method_oid: oid.into(),
+            location_uri: "https://pki.example".into(),
+        };
+        assert_eq!(
+            leaf().authority_info_access([aia]).self_sign(&key),
+            Err(BuilderError::InvalidOid)
+        );
+    }
     assert_eq!(
-        CertificateBuilder::new()
-            .subject(name("CN=Leaf"))
-            .validity(now, end)
-            .generate_ed25519()
-            .unwrap()
-            .issuer(&ca_without_cert_sign)
-            .unwrap()
-            .build()
+        leaf()
+            .extra_extension("1.2.3.4", true, [5, 0, 5, 0])
             .unwrap_err(),
-        BuilderError::IssuerCannotSignCertificates
+        BuilderError::InvalidExtension
     );
-
-    let ca_pathlen_zero = CertificateBuilder::new()
-        .subject(name("CN=ZeroPathCA"))
-        .validity(now, end)
-        .ca(Some(0))
-        .key_usage(KeyUsage::KEY_CERT_SIGN, true)
-        .generate_ed25519()
-        .unwrap()
-        .build()
-        .unwrap();
     assert_eq!(
-        CertificateBuilder::new()
-            .subject(name("CN=SubCA"))
-            .validity(now, end)
-            .ca(Some(0))
-            .generate_ed25519()
-            .unwrap()
-            .issuer(&ca_pathlen_zero)
-            .unwrap()
-            .build()
+        RequestBuilder::new(name("Request"))
+            .extra_extension("2.5.29.019", true, [5, 0])
             .unwrap_err(),
-        BuilderError::IssuerPathLengthExceeded
+        BuilderError::InvalidOid
     );
-
     assert_eq!(
-        CertificateBuilder::new()
-            .subject(name("CN=OutsideValidity"))
-            .validity(now, end + Duration::days(1))
-            .generate_ed25519()
-            .unwrap()
-            .issuer(&ca_pathlen_zero)
-            .unwrap()
-            .build()
-            .unwrap_err(),
-        BuilderError::ValidityOutsideIssuer
+        leaf()
+            .certificate_policies(["1.2.3.4", "1.2.3.4"])
+            .self_sign(&key),
+        Err(BuilderError::InvalidOid)
     );
 }
 
 #[test]
-fn issuer_key_mismatch_returns_key_mismatch() {
-    let now = OffsetDateTime::now_utc().replace_nanosecond(0).unwrap();
-    let end = now + Duration::days(30);
-    let ca_one = CertificateBuilder::new()
-        .subject(name("CN=CAOne"))
-        .validity(now, end)
-        .ca(Some(1))
-        .key_usage(KeyUsage::KEY_CERT_SIGN, true)
-        .generate_ed25519()
-        .unwrap()
-        .build()
-        .unwrap();
-    let other_ca = CertificateBuilder::new()
-        .subject(name("CN=OtherCA"))
-        .validity(now, end)
-        .ca(Some(1))
-        .key_usage(KeyUsage::KEY_CERT_SIGN, true)
-        .generate_ed25519()
-        .unwrap()
-        .build()
-        .unwrap();
-    let mismatched = IssuerMaterial::from_der(
-        ca_one.certificate.der.clone(),
-        other_ca.private_key.der.to_vec(),
-    );
+fn validates_san_aia_and_crl_locations_before_signing() {
+    let key = PrivateKey::generate_ed25519().unwrap();
+    let leaf = || CertificateBuilder::new(name("Leaf"), window());
+    for host in [
+        "",
+        "a..test",
+        "a.test.",
+        "-a.test",
+        "a-.test",
+        "a t.test",
+        "*.test",
+        "x.*.test",
+        "a\0.test",
+        "a\u{7f}.test",
+        "ä.test",
+        &"a".repeat(64),
+    ] {
+        assert_eq!(
+            leaf().add_san(dns(host)).self_sign(&key),
+            Err(BuilderError::InvalidSan),
+            "{host:?}"
+        );
+    }
+    for mailbox in [
+        "@example.test",
+        "a@@example.test",
+        "a b@example.test",
+        "a@example..test",
+        "a@*.example.test",
+        "a\t@example.test",
+        "a\0@example.test",
+    ] {
+        assert_eq!(
+            leaf().add_san(email(mailbox)).self_sign(&key),
+            Err(BuilderError::InvalidSan),
+            "{mailbox:?}"
+        );
+    }
+    for uri in [
+        "relative",
+        "https://",
+        "https:///path",
+        "://host.test",
+        "1http://host.test",
+        "https://host.test/has space",
+        "https://host.test/a\n",
+        "https://host.test/\u{7f}",
+        "https://host.test/\0",
+        "https://host.test/%zz",
+        "https://host.test:xyz/a",
+        "https://[not-a-literal]/",
+        "https://host.test/a#b#c",
+    ] {
+        assert_eq!(
+            leaf()
+                .add_san(SubjectAltName::Uri(uri.into()))
+                .self_sign(&key),
+            Err(BuilderError::InvalidSan),
+            "{uri:?}"
+        );
+        assert_eq!(
+            leaf().add_aia_ocsp(uri).self_sign(&key),
+            Err(BuilderError::InvalidAuthorityInfoAccess),
+            "{uri:?}"
+        );
+        assert_eq!(
+            leaf().add_crl_distribution_point(uri).self_sign(&key),
+            Err(BuilderError::InvalidCrlDistributionPoint),
+            "{uri:?}"
+        );
+    }
+    for upn in ["no-at", "a\0@example.test", "a\u{85}@example.test"] {
+        let name = SubjectAltName::UserPrincipalName(upn.into());
+        assert_eq!(
+            RequestBuilder::empty_subject().add_san(name).sign(&key),
+            Err(BuilderError::InvalidSan)
+        );
+    }
+}
+
+#[test]
+fn key_errors_are_immediate_and_debug_is_redacted() {
+    fn check_wipes_on_drop(_: &impl ZeroizeOnDrop) {}
+    let key = PrivateKey::generate_ed25519().unwrap();
+    check_wipes_on_drop(&key);
+    assert_eq!(format!("{key:?}"), "PrivateKey([REDACTED])");
+    for size in [1024, 2047, 2049, 16_385, usize::MAX] {
+        assert_eq!(
+            PrivateKey::generate_rsa(size).unwrap_err(),
+            BuilderError::RsaKeySizeRefused
+        );
+    }
+    let mut encoded = key.to_pkcs8_der().unwrap();
+    encoded.push(0);
     assert_eq!(
-        CertificateBuilder::new()
-            .subject(name("CN=Leaf"))
-            .validity(now, end)
-            .generate_ed25519()
-            .unwrap()
-            .issuer(&mismatched)
-            .unwrap()
-            .build()
-            .unwrap_err(),
-        BuilderError::KeyMismatch
+        PrivateKey::from_pkcs8_der(&encoded).unwrap_err(),
+        BuilderError::InvalidKey
+    );
+    assert!(
+        PrivateKey::from_pkcs8_pem(&pem::encode_zeroizing("RSA PRIVATE KEY", &encoded).unwrap())
+            .is_err()
+    );
+    let mut spki = key.public_key().as_spki_der().to_vec();
+    spki.push(0);
+    assert_eq!(
+        PublicKey::from_spki_der(&spki),
+        Err(BuilderError::InvalidKey)
+    );
+    for scheme in [SignatureScheme::EcdsaSha512, SignatureScheme::RsaPssSha256] {
+        assert_eq!(
+            RequestBuilder::new(name("Request"))
+                .signature_scheme(scheme)
+                .sign(&key),
+            Err(BuilderError::UnsupportedAlgorithm)
+        );
+    }
+    assert_eq!(
+        key.public_key()
+            .verify_signature(SignatureScheme::Ed25519, b"message", &[0; 64]),
+        Err(BuilderError::InvalidSignature)
     );
 }

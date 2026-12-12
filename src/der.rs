@@ -20,10 +20,6 @@ pub(crate) const SKI_OID: &[u8] = b"\x55\x1d\x0e";
 pub(crate) const AKI_OID: &[u8] = b"\x55\x1d\x23";
 pub(crate) const AIA_OID: &[u8] = b"\x2b\x06\x01\x05\x05\x07\x01\x01";
 pub(crate) const CERTIFICATE_POLICIES_OID: &[u8] = b"\x55\x1d\x20";
-#[allow(
-    dead_code,
-    reason = "shared wire constant for a future typed CRL distribution points extension"
-)]
 pub(crate) const CRL_DISTRIBUTION_POINTS_OID: &[u8] = b"\x55\x1d\x1f";
 pub(crate) const EXTENSION_REQUEST_OID: &[u8] = b"\x2a\x86\x48\x86\xf7\x0d\x01\x09\x0e";
 
@@ -356,11 +352,19 @@ pub(crate) fn write_octet_string(out: &mut Vec<u8>, bytes: &[u8]) {
     write_tlv(out, 0x04, bytes);
 }
 
+pub(crate) fn write_octet_string_with(out: &mut Vec<u8>, content: impl FnOnce(&mut Vec<u8>)) {
+    write_backpatched(out, 0x04, content);
+}
+
 pub(crate) fn write_sequence(out: &mut Vec<u8>, fields: impl FnOnce(&mut Vec<u8>)) {
     write_constructed(out, 0x30, fields);
 }
 
 pub(crate) fn write_constructed(out: &mut Vec<u8>, tag: u8, fields: impl FnOnce(&mut Vec<u8>)) {
+    write_backpatched(out, tag, fields);
+}
+
+fn write_backpatched(out: &mut Vec<u8>, tag: u8, fields: impl FnOnce(&mut Vec<u8>)) {
     out.extend_from_slice(&[tag, 0]);
     let start = out.len();
     fields(out);

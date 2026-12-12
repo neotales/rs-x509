@@ -10,16 +10,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - Added bounded PEM bundles, zeroizing PEM output, and caller-buffer and explicit-budget OpenSSH bcrypt derivation.
+- Added DER-first certificate and chain inspection, explicit certificate signature checks, and external PKCS#10 parsing with proof-of-possession verification.
 
 ### Changed
 
 - OpenSSH bcrypt derivation now returns `Zeroizing<Vec<u8>>` and defaults to a 4,096-round limit. Use `derive_key_with_max_rounds` for trusted offline data that needs a higher budget.
 - PEM accepts LF and CRLF with ASCII whitespace only. Invalid requested labels and mismatched input labels are distinct errors.
+- **Breaking:** Generate or import a `PrivateKey` independently of the builders. Use `RequestBuilder::sign` for CSRs, `CertificateBuilder::self_sign` for self-signing, and a reusable `Issuer` for approved issuance. Use `as_der` and `to_pem` in place of public certificate and CSR fields.
 
 ### Security
 
 - Unified structural DER checks across PEM and X.509 conversion, compare builder extension OIDs by canonical identity, and reject noncanonical SSH `mpint` encodings.
 - Bound PEM input before allocating, avoid growing private PEM buffers, and explicitly enable zeroization for the Blowfish key schedule and SHA-2 state.
+- Require critical CA Basic Constraints and certificate-signing Key Usage for issuers, enforce validity and path-length limits, and sign RSA artifacts with fallible, blinded operations without cloning private keys.
 
 ## [0.0.0-alpha.7] - 2026-12-10
 

@@ -1,17 +1,62 @@
+#![forbid(unsafe_code)]
 #![allow(
     clippy::doc_markdown,
     reason = "algorithm names in this catalog are proper nouns, not Rust items"
 )]
 
-//! X.509 identifiers, certificate generation, and SSH wire conversion.
+//! X.509 certificate issuance and inspection, PKCS#10 requests, and SSH codecs.
 //!
-//! This crate keeps the shared X.509 object-identifier catalog, converts
-//! complete DER certificates to and from the RFC 6187 SSH public-key blob,
-//! and converts between X.509 SubjectPublicKeyInfo and OpenSSH v01
-//! certificates. An SSH private key plus its matching public line becomes a
-//! self-signed X.509 certificate, a PKCS#8 private key, and a
-//! SubjectPublicKeyInfo public key. An OpenSSH v01 certificate still does not
-//! contain a private key.
+//! Keep the [`PrivateKey`] when creating a request with [`RequestBuilder`].
+//! Certificate authorities verify proof of possession, then supply an approved
+//! [`CertificateBuilder`] profile to [`Issuer::issue_request`]. Neither proof
+//! of possession nor a certificate signature check establishes trust.
+//! SSH conversion is available separately in the SSH modules.
+//!
+//! ## Issue a leaf under a private CA
+//!
+//! ```
+//! use neotales_x509::{
+//!     CertificateBuilder, DistinguishedName, Issuer, PrivateKey, SubjectAltName, Validity,
+//! };
+//! use time::Duration;
+//!
+//! # fn main() -> Result<(), neotales_x509::BuilderError> {
+//! let validity = Validity::from_now(Duration::days(30))?;
+//! let root_key = PrivateKey::generate_ed25519()?;
+//! let root = CertificateBuilder::root_ca(
+//!     DistinguishedName::new().common_name("Example Root"), validity,
+//! ).self_sign(&root_key)?;
+//! let issuer = Issuer::new(root, root_key)?;
+//!
+//! let leaf_key = PrivateKey::generate_p256()?;
+//! let profile = CertificateBuilder::tls_server(
+//!     DistinguishedName::new().common_name("service.example"),
+//!     vec![SubjectAltName::Dns("service.example".into())],
+//!     validity,
+//! );
+//! let leaf = issuer.issue(&profile, &leaf_key.public_key())?;
+//! leaf.verify_signature_with(&issuer.public_key())?; // Signature only, not trust.
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! ## Create and verify a PKCS#10 request
+//!
+//! ```
+//! use neotales_x509::{CertificateRequest, DistinguishedName, PrivateKey, RequestBuilder};
+//!
+//! # fn main() -> Result<(), neotales_x509::BuilderError> {
+//! let key = PrivateKey::generate_p384()?;
+//! let request = RequestBuilder::new(DistinguishedName::new().common_name("Example"))
+//!     .sign(&key)?;
+//! let submission = request.to_pem()?; // Send the request, not the retained key.
+//!
+//! let verified = CertificateRequest::from_pem(&submission)?.verify_signature()?;
+//! assert!(verified.public_key().same_key(&key.public_key()));
+//! // A CA still decides which name, usages, and extensions to approve.
+//! # Ok(())
+//! # }
+//! ```
 
 pub mod builder;
 pub(crate) mod der;
@@ -25,9 +70,10 @@ pub mod openssh_bcrypt;
 mod ssh_wire;
 
 pub use builder::{
-    AsIssuer, BuilderError, BuiltCertificate, Certificate, CertificateBuilder, CertificateRequest,
-    DistinguishedName, ExtendedKeyUsage, IssuerMaterial, KeyUsage, PrivateKey, RsaPadding,
-    SerialNumber, SigningHash, SubjectAltName,
+    AccessDescription, BasicConstraints, BuilderError, Certificate, CertificateBuilder,
+    CertificateChain, CertificateRequest, DistinguishedName, ExtendedKeyUsage, Issuer,
+    KeyAlgorithm, KeyUsage, ParsedExtension, PrivateKey, PublicKey, RequestBuilder, SerialNumber,
+    SignatureScheme, SubjectAltName, Validity, VerifiedCertificateRequest,
 };
 pub use openssh_cert::OpenSshCertError;
 pub use ssh::SshX509Error;
