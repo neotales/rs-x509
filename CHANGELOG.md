@@ -14,12 +14,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Added `Rfc6187Chain` for counted certificate and OCSP wire transport and `VerificationPolicy` for CA-pinned OpenSSH verification.
 - Added caller-owned `PrivateKey` and `PublicKey`, reusable `Issuer`, named PKI profiles, CRL distribution points, and `CertificateChain`.
 - Added key-first `RequestBuilder` and CA issuance using an independently approved certificate profile.
+- Added RFC 9881 ML-DSA-44, ML-DSA-65, and ML-DSA-87 certificate and CSR signing and inspection, with all three PKCS#8 import forms. The `pqc` feature also supports verification without `pki`.
 
 ### Changed
 
 - OpenSSH bcrypt derivation returns `Zeroizing<Vec<u8>>` and defaults to 4,096 rounds and 8,192 total blocks (`rounds × ceil(output_len / 32)`). `derive_key_with_max_rounds` retains the default block limit; `derive_key_with_limits` configures both for trusted offline data. SSH key-pair import reports `KdfWorkLimitExceeded` separately from a decryption failure.
 - PEM accepts LF and CRLF with ASCII whitespace only. Invalid requested labels and mismatched input labels are distinct errors.
-- Defaults are `pki` and `pem`. docs.rs builds all features.
+- Defaults are `pki`, `pem`, and `pqc`. For classical-only issuance, enable `pki` and `pem` without default features. docs.rs builds all features.
+- Updated CI scripts to VaelJS 0.0.0-alpha.15 and replaced the tag check's TOML parser with Cargo metadata.
 - `ssh_keypair_to_x509` returns shared certificate and key types with explicit exports. This crate no longer depends on `rcgen`, `ring`, or `x509-parser`.
 
 ### Security
