@@ -58,7 +58,8 @@ jobs:
           cd "$version"
           ./config --prefix="$RUNNER_TEMP/openssl" no-shared no-tests no-docs
           make -j"$(nproc)" build_sw
-          make install_sw
+          make install_sw install_ssldirs
+          test -f "$RUNNER_TEMP/openssl/ssl/openssl.cnf"
           echo "$RUNNER_TEMP/openssl/bin" >> "$GITHUB_PATH"
           echo "NEOTALES_REQUIRE_OPENSSL_PQC=1" >> "$GITHUB_ENV"
 
