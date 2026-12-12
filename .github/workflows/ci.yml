@@ -45,8 +45,30 @@ jobs:
       - name: Clippy
         run: cargo clippy --all-targets --all-features -- -D warnings
 
+      - name: Build OpenSSL 4.0.3 for ML-DSA interoperability
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          version=openssl-4.0.3
+          curl -fsSL -o "$version.tar.gz" "https://github.com/openssl/openssl/releases/download/$version/$version.tar.gz"
+          echo "325b5c806167c13b40b1ffeadfe0248197c00eccc4cf123ec1e28d2d2fd216d9  $version.tar.gz" | sha256sum -c -
+          tar -xzf "$version.tar.gz"
+          cd "$version"
+          ./config --prefix="$RUNNER_TEMP/openssl" no-shared no-tests no-docs
+          make -j"$(nproc)" build_sw
+          make install_sw
+          echo "$RUNNER_TEMP/openssl/bin" >> "$GITHUB_PATH"
+          echo "NEOTALES_REQUIRE_OPENSSL_PQC=1" >> "$GITHUB_ENV"
+
       - name: Test
-        run: cargo test --all-targets --all-features
+        run: |
+          cargo test --locked --all-targets --all-features
+          cargo test --locked --all-targets
+          cargo test --locked --no-default-features --features pki,pem
+          cargo test --locked --no-default-features --features inspect
+          cargo test --locked --no-default-features --features pqc
 
       - name: Test documentation
         run: |
@@ -58,7 +80,9 @@ jobs:
           cargo check --no-default-features
           cargo check --no-default-features --features pem
           cargo check --no-default-features --features inspect
+          cargo check --no-default-features --features pqc
           cargo check --no-default-features --features pki
+          cargo check --no-default-features --features pki,pem
           cargo check
           cargo check --no-default-features --features openssh-bcrypt
           cargo check --no-default-features --features openssh-cert
@@ -66,6 +90,7 @@ jobs:
           cargo check --no-default-features --features ssh-x509
           cargo check --no-default-features --features ssh-keypair
           cargo check --no-default-features --features openssh-cert,inspect
+          cargo check --no-default-features --features ssh-compat
 
       - name: Documentation
         env:

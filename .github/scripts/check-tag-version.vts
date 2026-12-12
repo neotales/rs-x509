@@ -1,9 +1,8 @@
-import { readTextFile } from "vael:fs";
+import { execSync } from "vael:exec";
 import process from "node:process";
-import { parseToml, type TomlTable } from "./toml.vts";
 
-function isPlainObject(value: unknown): value is TomlTable {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
+interface CargoMetadata {
+  packages: Array<{ version: string }>;
 }
 
 function main(): number {
@@ -13,22 +12,23 @@ function main(): number {
     return 1;
   }
 
-  const manifest = parseToml(readTextFile("Cargo.toml"));
-  const pkg = manifest.package;
-  if (!isPlainObject(pkg)) {
-    console.error("Cargo.toml has no [package] table");
+  const output = execSync(["cargo", "metadata", "--no-deps", "--format-version", "1"], {
+    stdout: "piped",
+    stderr: "inherit",
+  });
+  if (!output.success) {
+    console.error("::error::cargo metadata failed");
     return 1;
   }
 
-  const version = pkg.version;
-  if (typeof version !== "string") {
-    console.error(
-      "Cargo.toml [package] version is not a literal string. " +
-        "This template expects a single crate, not an inherited workspace version.",
-    );
+  const { packages } = JSON.parse(output.text()) as CargoMetadata;
+  const [pkg] = packages;
+  if (packages.length !== 1 || !pkg) {
+    console.error("::error::expected exactly one package in cargo metadata");
     return 1;
   }
 
+  const { version } = pkg;
   const expected = `v${version}`;
   console.log(`tag: ${tag}`);
   console.log(`Cargo.toml version: ${version}`);
