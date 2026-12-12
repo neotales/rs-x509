@@ -2,8 +2,10 @@
 
 use std::{fmt::Write as _, ops::Range};
 
-use super::{BuilderError, SignatureScheme};
-use crate::der::{DerCursor, DerError, DerTlv, has_tag, next_tlv, validated_tlv};
+use super::{BuilderError, SignatureScheme, mldsa::Variant};
+use crate::der::{
+    DerCursor, DerError, DerTlv, has_tag, next_tlv, parse_algorithm_identifier, validated_tlv,
+};
 #[cfg(feature = "pki")]
 use crate::der::{write_bit_string, write_sequence};
 
@@ -105,6 +107,31 @@ pub(super) fn bit_bytes(bits: DerTlv<'_>) -> Result<&[u8], DerError> {
         [0, bytes @ ..] if !bytes.is_empty() => Ok(bytes),
         _ => Err(DerError),
     }
+}
+
+pub(super) struct Spki<'a> {
+    pub(super) oid: &'a [u8],
+    pub(super) params: Option<DerTlv<'a>>,
+    pub(super) bits: DerTlv<'a>,
+    pub(super) mldsa: Option<Variant>,
+}
+
+pub(super) fn parse_spki(mut fields: &[u8]) -> Result<Spki<'_>, DerError> {
+    let (oid, params) = parse_algorithm_identifier(seq(&mut fields)?).map_err(|()| DerError)?;
+    let bits = take(&mut fields, 0, 3, false)?;
+    finish(fields)?;
+    let mldsa = Variant::from_oid(oid);
+    if let Some(variant) = mldsa
+        && (params.is_some() || bit_bytes(bits)?.len() != variant.public_key_len())
+    {
+        return Err(DerError);
+    }
+    Ok(Spki {
+        oid,
+        params,
+        bits,
+        mldsa,
+    })
 }
 
 pub(super) fn oid(text: &str) -> Result<crate::der::Oid, BuilderError> {

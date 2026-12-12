@@ -17,6 +17,66 @@ use time::{
 };
 use zeroize::ZeroizeOnDrop;
 
+#[test]
+fn pkcs8_attributes_require_attribute_structure_and_der_set_order() {
+    use zeroize::Zeroizing;
+
+    const A: &[u8] = &[0x30, 10, 6, 2, 0x2a, 1, 0x31, 4, 5, 0, 5, 0];
+    const B: &[u8] = &[0x30, 10, 6, 2, 0x2a, 2, 0x31, 4, 4, 0, 5, 0];
+    const UNSORTED_VALUES: &[u8] = &[0x30, 10, 6, 2, 0x2a, 2, 0x31, 4, 5, 0, 4, 0];
+    const WRONG_VALUE_TAG: &[u8] = &[0x30, 8, 6, 2, 0x2a, 2, 0x30, 2, 5, 0];
+
+    let import = |attributes: &[&[u8]]| {
+        let len = u8::try_from(attributes.iter().map(|attr| attr.len()).sum::<usize>()).unwrap();
+        let mut der = Zeroizing::new(Vec::with_capacity(50 + usize::from(len)));
+        der.extend_from_slice(&[0x30, 48 + len, 2, 1, 0]);
+        der.extend_from_slice(neotales_x509::ED25519_ALGORITHM_IDENTIFIER);
+        der.extend_from_slice(&[4, 34, 4, 32]);
+        der.extend_from_slice(&[42; 32]); // Public test seed.
+        der.extend_from_slice(&[0xa0, len]);
+        for attribute in attributes {
+            der.extend_from_slice(attribute);
+        }
+        PrivateKey::from_pkcs8_der(&der)
+    };
+    assert_eq!(import(&[A, B]).unwrap().algorithm(), KeyAlgorithm::Ed25519);
+    for malformed in [
+        &[&[5, 0][..]][..], // Attribute must be a SEQUENCE.
+        &[WRONG_VALUE_TAG],
+        &[UNSORTED_VALUES],
+        &[B, A],
+    ] {
+        assert_eq!(import(malformed).unwrap_err(), BuilderError::InvalidKey);
+    }
+}
+
+#[test]
+fn classical_pkcs8_does_not_treat_a_second_attributes_field_as_an_extension() {
+    use zeroize::Zeroizing;
+
+    let mut der = Zeroizing::new(Vec::with_capacity(71));
+    der.extend_from_slice(&[
+        0x30, 65, 2, 1, 0, // OneAsymmetricKey v1
+        0x30, 19, 6, 7, 0x2a, 0x86, 0x48, 0xce, 0x3d, 2, 1, // id-ecPublicKey
+        6, 8, 0x2a, 0x86, 0x48, 0xce, 0x3d, 3, 1, 7, // P-256
+        4, 39, 0x30, 37, 2, 1, 1, 4, 32, // ECPrivateKey
+    ]);
+    der.extend_from_slice(&[42; 32]); // Public test scalar.
+    assert_eq!(
+        PrivateKey::from_pkcs8_der(&der).unwrap().algorithm(),
+        KeyAlgorithm::EcdsaP256
+    );
+    der[1] += 2;
+    der.extend_from_slice(&[0xa0, 0]);
+    assert!(PrivateKey::from_pkcs8_der(&der).is_ok());
+    der[1] += 2;
+    der.extend_from_slice(&[0xa0, 0]);
+    assert_eq!(
+        PrivateKey::from_pkcs8_der(&der).unwrap_err(),
+        BuilderError::InvalidKey
+    );
+}
+
 #[cfg(feature = "pqc")]
 mod pqc {
     use super::*;

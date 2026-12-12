@@ -86,6 +86,14 @@ impl KeyUsage {
         (self.0 & other.0) == other.0
     }
 
+    pub(super) const fn is_valid_for_mldsa(self) -> bool {
+        let allowed = Self::DIGITAL_SIGNATURE.0
+            | Self::CONTENT_COMMITMENT.0
+            | Self::KEY_CERT_SIGN.0
+            | Self::CRL_SIGN.0;
+        self.0 & !allowed == 0
+    }
+
     #[cfg(feature = "pki")]
     pub(super) fn validate_for(self, algorithm: KeyAlgorithm) -> Result<(), BuilderError> {
         let encipher_decipher = Self::ENCIPHER_ONLY | Self::DECIPHER_ONLY;
@@ -95,7 +103,10 @@ impl KeyUsage {
             KeyAlgorithm::Ed25519 => agreement | encipherment,
             #[cfg(feature = "pqc")]
             KeyAlgorithm::MlDsa44 | KeyAlgorithm::MlDsa65 | KeyAlgorithm::MlDsa87 => {
-                agreement | encipherment
+                return self
+                    .is_valid_for_mldsa()
+                    .then_some(())
+                    .ok_or(BuilderError::InvalidKeyUsage);
             }
             KeyAlgorithm::Rsa { .. } => agreement,
             KeyAlgorithm::EcdsaP256 | KeyAlgorithm::EcdsaP384 | KeyAlgorithm::EcdsaP521 => {

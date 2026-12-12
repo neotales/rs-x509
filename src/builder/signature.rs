@@ -27,12 +27,18 @@ pub enum SignatureScheme {
     /// Pure Ed25519, without a prehash or algorithm parameters.
     Ed25519,
     /// Pure ML-DSA-44 with an empty context and absent algorithm parameters.
+    ///
+    /// Requires the `pqc` feature.
     #[cfg(feature = "pqc")]
     MlDsa44,
     /// Pure ML-DSA-65 with an empty context and absent algorithm parameters.
+    ///
+    /// Requires the `pqc` feature.
     #[cfg(feature = "pqc")]
     MlDsa65,
     /// Pure ML-DSA-87 with an empty context and absent algorithm parameters.
+    ///
+    /// Requires the `pqc` feature.
     #[cfg(feature = "pqc")]
     MlDsa87,
     /// ECDSA with SHA-256.

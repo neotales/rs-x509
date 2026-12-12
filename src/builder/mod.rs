@@ -4,7 +4,6 @@ mod certificate;
 mod error;
 mod extensions;
 mod keys;
-#[cfg(feature = "pqc")]
 mod mldsa;
 #[cfg(feature = "ssh-keypair")]
 pub(crate) use keys::PrivateMaterial;

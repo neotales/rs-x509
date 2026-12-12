@@ -125,6 +125,55 @@ mod issuance {
         })
     }
 
+    fn expanded_pkcs8(alg: &[u8], expanded: &[u8], public: Option<&[u8]>) -> Zeroizing<Vec<u8>> {
+        let fields = 3
+            + alg.len()
+            + tlv_size(tlv_size(expanded.len()))
+            + public.map_or(0, |bits| tlv_size(bits.len() + 1));
+        let mut der = Zeroizing::new(Vec::with_capacity(tlv_size(fields)));
+        write_sequence(&mut der, |out| {
+            write_tlv(out, 0x02, &[u8::from(public.is_some())]);
+            out.extend_from_slice(alg);
+            write_octet_string_with(out, |out| write_tlv(out, 0x04, expanded));
+            if let Some(bits) = public {
+                write_tlv(out, 0x81, &[&[0], bits].concat());
+            }
+        });
+        der
+    }
+
+    #[expect(deprecated, reason = "constructing expanded-only PKCS#8 test inputs")]
+    fn rejects_inconsistent_expansion<P: MlDsaParams>(variant: Variant) {
+        use ml_dsa::common::typenum::Unsigned as _;
+
+        let key = SigningKey::<P>::from_seed(&Seed::default());
+        let mut expanded = Zeroizing::new(key.expanded_key().to_expanded());
+        let public = key.as_ref().encode();
+        let alg = variant.algorithm_der();
+        let start_t0 = expanded.len() - P::T0Size::USIZE;
+        for outer_public in [None, Some(public.as_slice())] {
+            let valid = expanded_pkcs8(alg, &expanded, outer_public);
+            assert!(PrivateKey::from_pkcs8_der(&valid).is_ok());
+            // A one-bit change in t0 need not break a pairwise signature check.
+            for offset in [64, 127, start_t0, expanded.len() - 1] {
+                expanded[offset] ^= 1;
+                let corrupt = expanded_pkcs8(alg, &expanded, outer_public);
+                assert_eq!(
+                    PrivateKey::from_pkcs8_der(&corrupt).unwrap_err(),
+                    BuilderError::InvalidKey
+                );
+                expanded[offset] ^= 1;
+            }
+        }
+    }
+
+    #[test]
+    fn expanded_only_pkcs8_rejects_corrupted_tr_and_t0_even_with_matching_public_key() {
+        rejects_inconsistent_expansion::<MlDsa44>(Variant::MlDsa44);
+        rejects_inconsistent_expansion::<MlDsa65>(Variant::MlDsa65);
+        rejects_inconsistent_expansion::<MlDsa87>(Variant::MlDsa87);
+    }
+
     // Exercise the private-key codec at each exact field size without logging key bytes.
     #[expect(
         deprecated,

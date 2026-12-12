@@ -14,7 +14,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Added `Rfc6187Chain` for counted certificate and OCSP wire transport and `VerificationPolicy` for CA-pinned OpenSSH verification.
 - Added caller-owned `PrivateKey` and `PublicKey`, reusable `Issuer`, named PKI profiles, CRL distribution points, and `CertificateChain`.
 - Added key-first `RequestBuilder` and CA issuance using an independently approved certificate profile.
-- Added RFC 9881 ML-DSA-44, ML-DSA-65, and ML-DSA-87 certificate and CSR signing and inspection, with all three PKCS#8 import forms. The `pqc` feature also supports verification without `pki`.
+- Added RFC 9881 ML-DSA-44, ML-DSA-65, and ML-DSA-87 certificate and CSR signing and inspection. The `pqc` feature also supports verification without `pki`.
+- ML-DSA PKCS#8 imports accept seed-only, expanded-only, and combined keys. Export uses seed-only when a seed is available and expanded-only otherwise.
+- Added `oids::ML_KEM_*_ALGORITHM_IDENTIFIER` re-exports as aliases for the existing RFC 9935 constants. They do not add ML-KEM key operations.
 
 ### Changed
 
@@ -33,6 +35,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Reject unknown critical options and user-only `source-address` or `force-command` on host certificates. `VerificationPolicy::client_ip` opts into `source-address` and checks strict CIDRs against the trusted peer address. `force-command` requires explicit opt-in and caller enforcement.
 - Bound certificate and CSR object counts and the size of signed output before signing. Reject requests containing PKCS#9 `challengePassword`. Use zeroizing buffers for Ed25519 PKCS#8 import and export.
 - Enforce subject key-family Key Usage, a sole and critical `timeStamping` EKU, and stricter SAN, AIA, and CRL distribution point syntax.
+- Reject inconsistent expanded-only ML-DSA keys, noncanonical PKCS#8 attributes, and imported certificates that violate the RFC 9881 subject-key profile.
 - Validate RFC 6187 leaf key contents, matching certificate signature identifiers, and OCSP status/response framing. Legacy SHA-1 RSA selection is explicit.
 - Manual release dispatch checks and dry-runs only, including when dispatched on a tag.
 

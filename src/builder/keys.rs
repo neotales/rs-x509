@@ -49,12 +49,18 @@ pub enum KeyAlgorithm {
     /// Ed25519.
     Ed25519,
     /// RFC 9881 ML-DSA-44.
+    ///
+    /// Requires the `pqc` feature.
     #[cfg(feature = "pqc")]
     MlDsa44,
     /// RFC 9881 ML-DSA-65.
+    ///
+    /// Requires the `pqc` feature.
     #[cfg(feature = "pqc")]
     MlDsa65,
     /// RFC 9881 ML-DSA-87.
+    ///
+    /// Requires the `pqc` feature.
     #[cfg(feature = "pqc")]
     MlDsa87,
     /// NIST P-256.
@@ -116,8 +122,10 @@ pub(crate) enum PrivateMaterial {
 #[cfg(feature = "pki")]
 /// Caller-owned signing key. Crate-owned secret buffers are wiped on drop.
 ///
-/// The underlying cryptographic backends can leave secret
-/// arithmetic or nonce state in stack or heap buffers outside this crate's control.
+/// Upstream pure-Rust backends, including `ml-dsa`, `rsa`, `ecdsa`, and
+/// `rfc6979`, can leave transient signing or key-expansion data in stack or
+/// heap buffers that this crate cannot wipe. This crate does not wipe
+/// caller-owned inputs or copies.
 ///
 /// It is not cloneable or comparable. Unencrypted PKCS#8 export is explicit;
 /// the caller must protect any copies it makes.
@@ -171,6 +179,8 @@ impl PrivateKey {
 
     /// Generates an ML-DSA-44 key with system randomness.
     ///
+    /// Requires the `pqc` feature.
+    ///
     /// # Errors
     /// Returns [`BuilderError::Entropy`] if system randomness fails.
     #[cfg(feature = "pqc")]
@@ -180,6 +190,8 @@ impl PrivateKey {
 
     /// Generates an ML-DSA-65 key with system randomness.
     ///
+    /// Requires the `pqc` feature.
+    ///
     /// # Errors
     /// Returns [`BuilderError::Entropy`] if system randomness fails.
     #[cfg(feature = "pqc")]
@@ -188,6 +200,8 @@ impl PrivateKey {
     }
 
     /// Generates an ML-DSA-87 key with system randomness.
+    ///
+    /// Requires the `pqc` feature.
     ///
     /// # Errors
     /// Returns [`BuilderError::Entropy`] if system randomness fails.
@@ -272,8 +286,15 @@ impl PrivateKey {
     /// 2048–16384-bit modulus. Import checks component bounds and CRT consistency
     /// but is not a primality certificate for the supplied factors.
     ///
-    /// With `pqc`, imports the RFC 9881 seed-only, expanded-only, and
-    /// combined formats. In the combined format the two forms must agree.
+    /// With `pqc`, imports the RFC 9881 seed-only, expanded-only, and combined
+    /// formats. Seed-only import derives all key material from the seed.
+    /// Combined import compares the supplied expansion with the derived
+    /// expansion in constant time. Expanded-only import checks the length,
+    /// packed coefficient ranges, public-key hash (`tr`), and low coefficients
+    /// (`t0`) against the derived public key and key equation. All forms check
+    /// that any embedded public key matches. Prefer seed-only or combined keys
+    /// for imports from untrusted sources: without a seed, import cannot check
+    /// that the expanded key came from a seed.
     ///
     /// # Errors
     /// Rejects malformed, inconsistent, unsupported, or out-of-policy keys.
@@ -283,18 +304,19 @@ impl PrivateKey {
         let version = wire::take(&mut fields, 0, 2, false).map_err(invalid)?;
         let (oid, params) = parse_algorithm_identifier(wire::seq(&mut fields).map_err(invalid)?)
             .map_err(|()| BuilderError::InvalidKey)?;
+        let private = one_asymmetric_key_private(&mut fields).map_err(invalid)?;
         if oid == ED25519_OID {
             if params.is_some() {
                 return Err(BuilderError::InvalidKey);
             }
-            return import_ed25519(version.content, fields);
+            return import_ed25519(private, one_asymmetric_key_public(version.content, fields)?);
         }
         #[cfg(feature = "pqc")]
         if let Some(variant) = Variant::from_oid(oid) {
             if params.is_some() {
                 return Err(BuilderError::InvalidKey);
             }
-            let (private, public) = one_asymmetric_key_fields(version.content, fields)?;
+            let public = one_asymmetric_key_public(version.content, fields)?;
             let material = match variant {
                 Variant::MlDsa44 => PrivateMaterial::MlDsa44(MldsaPrivate::import(private)?),
                 Variant::MlDsa65 => PrivateMaterial::MlDsa65(MldsaPrivate::import(private)?),
@@ -343,6 +365,10 @@ impl PrivateKey {
     }
 
     /// Imports one unencrypted `PRIVATE KEY` PEM block.
+    ///
+    /// Uses the same ML-DSA checks as [`Self::from_pkcs8_der`], including
+    /// consistency checks for expanded-only keys. Prefer seed-only or combined
+    /// keys for imports from untrusted sources.
     ///
     /// # Errors
     /// Rejects invalid framing or any key rejected by [`Self::from_pkcs8_der`].
@@ -604,7 +630,7 @@ impl Eq for PublicKey {}
 impl PublicKey {
     #[cfg(feature = "pki")]
     pub(crate) fn matches_payload(&self, bytes: &[u8]) -> Result<bool, BuilderError> {
-        let (_, _, original) = spki_fields(self.as_spki_der())?;
+        let (_, original) = spki_fields(self.as_spki_der())?;
         if original == bytes {
             return Ok(true);
         }
@@ -625,12 +651,9 @@ impl PublicKey {
     /// # Errors
     /// Rejects invalid DER, unsupported algorithms, or invalid key components.
     pub fn from_spki_der(der: &[u8]) -> Result<Self, BuilderError> {
-        let (oid, params, bits) = spki_fields(der)?;
+        let (spki, bits) = spki_fields(der)?;
         #[cfg(feature = "pqc")]
-        if let Some(variant) = Variant::from_oid(oid) {
-            if params.is_some() {
-                return Err(BuilderError::InvalidKey);
-            }
+        if let Some(variant) = spki.mldsa {
             let material = match variant {
                 Variant::MlDsa44 => PublicMaterial::MlDsa44(mldsa::decode_public(bits)?),
                 Variant::MlDsa65 => PublicMaterial::MlDsa65(mldsa::decode_public(bits)?),
@@ -638,8 +661,8 @@ impl PublicKey {
             };
             return Ok(Self::with_bits(material, der.to_vec(), bits));
         }
-        let material = match oid {
-            ED25519_OID if params.is_none() => {
+        let material = match spki.oid {
+            ED25519_OID if spki.params.is_none() => {
                 let bytes = bits.try_into().map_err(|_| BuilderError::InvalidKey)?;
                 let key = ed25519_dalek::VerifyingKey::from_bytes(bytes)
                     .map_err(|_| BuilderError::InvalidKey)?;
@@ -648,7 +671,8 @@ impl PublicKey {
                 }
                 PublicMaterial::Ed25519(key)
             }
-            EC_OID => match params
+            EC_OID => match spki
+                .params
                 .filter(|p| has_tag(*p, 0, 6, false))
                 .map(|p| p.content)
             {
@@ -666,7 +690,7 @@ impl PublicKey {
                 ),
                 _ => return Err(BuilderError::UnsupportedAlgorithm),
             },
-            RSA_OID if null_or_absent(params) => PublicMaterial::Rsa(parse_rsa_public(bits)?),
+            RSA_OID if null_or_absent(spki.params) => PublicMaterial::Rsa(parse_rsa_public(bits)?),
             _ => return Err(BuilderError::UnsupportedAlgorithm),
         };
         Ok(Self::with_bits(material, der.to_vec(), bits))
@@ -683,7 +707,7 @@ impl PublicKey {
 
     #[cfg(feature = "pki")]
     fn from_material(material: PublicMaterial, der: Vec<u8>) -> Result<Self, BuilderError> {
-        let (_, _, bits) = spki_fields(&der)?;
+        let (_, bits) = spki_fields(&der)?;
         let key_identifier = key_identifier(bits);
         Ok(Self(Arc::new(PublicKeyData {
             material,
@@ -842,31 +866,40 @@ fn key_identifier(bits: &[u8]) -> [u8; 20] {
     id
 }
 
-type SpkiFields<'a> = (&'a [u8], Option<crate::der::DerTlv<'a>>, &'a [u8]);
-
-fn spki_fields(der: &[u8]) -> Result<SpkiFields<'_>, BuilderError> {
+fn spki_fields(der: &[u8]) -> Result<(wire::Spki<'_>, &[u8]), BuilderError> {
     let parse = || {
-        let mut fields = wire::document(der)?.content;
-        let (oid, params) = parse_algorithm_identifier(wire::seq(&mut fields)?)
-            .map_err(|()| crate::der::DerError)?;
-        let bits = wire::bit_bytes(wire::take_any(&mut fields)?)?;
-        wire::finish(fields)?;
-        Ok::<_, crate::der::DerError>((oid, params, bits))
+        let spki = wire::parse_spki(wire::document(der)?.content)?;
+        let bits = wire::bit_bytes(spki.bits)?;
+        Ok::<_, crate::der::DerError>((spki, bits))
     };
     parse().map_err(|_| BuilderError::InvalidKey)
 }
 
 #[cfg(feature = "pki")]
-fn one_asymmetric_key_fields<'a>(
+fn one_asymmetric_key_private<'a>(fields: &mut &'a [u8]) -> Result<&'a [u8], crate::der::DerError> {
+    let private = wire::take(fields, 0, 4, false)?.content;
+    if matches!(fields.first(), Some(0x80 | 0xa0)) {
+        let attrs = wire::take(fields, 2, 0, true)?;
+        validate_pkcs8_attributes(attrs.content)?;
+    }
+    // The EC/RSA decoder permits future extension fields. An attributes
+    // field is not an extension and may occur only once, before the public key.
+    let mut tail = *fields;
+    while !tail.is_empty() {
+        let field = wire::take_any(&mut tail)?;
+        if field.class == 2 && field.number == 0 {
+            return Err(crate::der::DerError);
+        }
+    }
+    Ok(private)
+}
+
+#[cfg(feature = "pki")]
+fn one_asymmetric_key_public<'a>(
     version: &[u8],
     mut fields: &'a [u8],
-) -> Result<(&'a [u8], Option<&'a [u8]>), BuilderError> {
+) -> Result<Option<&'a [u8]>, BuilderError> {
     let invalid = |_| BuilderError::InvalidKey;
-    let private = wire::take(&mut fields, 0, 4, false).map_err(invalid)?;
-    if fields.first() == Some(&0xa0) {
-        // Optional IMPLICIT attributes precede the public key.
-        wire::take(&mut fields, 2, 0, true).map_err(invalid)?;
-    }
     let public = match version {
         [0] => None,
         [1] => {
@@ -879,12 +912,32 @@ fn one_asymmetric_key_fields<'a>(
         _ => return Err(BuilderError::InvalidKey),
     };
     wire::finish(fields).map_err(invalid)?;
-    Ok((private.content, public))
+    Ok(public)
 }
 
 #[cfg(feature = "pki")]
-fn import_ed25519(version: &[u8], fields: &[u8]) -> Result<PrivateKey, BuilderError> {
-    let (private, public) = one_asymmetric_key_fields(version, fields)?;
+fn validate_pkcs8_attributes(mut attrs: &[u8]) -> Result<(), crate::der::DerError> {
+    use crate::der::DerError;
+
+    let mut previous = None;
+    while !attrs.is_empty() {
+        let attribute = wire::seq(&mut attrs)?;
+        // The document validator orders the universal attrValues SET OF,
+        // but cannot recognize the outer IMPLICIT [0] as another SET OF.
+        if previous.is_some_and(|prev| prev > attribute.encoded) {
+            return Err(DerError);
+        }
+        previous = Some(attribute.encoded);
+        let mut fields = attribute.content;
+        wire::take(&mut fields, 0, 6, false)?;
+        wire::take(&mut fields, 0, 17, true)?;
+        wire::finish(fields)?;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "pki")]
+fn import_ed25519(private: &[u8], public: Option<&[u8]>) -> Result<PrivateKey, BuilderError> {
     let seed: &[u8; 32] = wire::unwrapped(private, 4, false)
         .map_err(|_| BuilderError::InvalidKey)?
         .try_into()

@@ -1,7 +1,9 @@
 //! RFC 9881 algorithm identifiers and the FIPS 204 backend adapter.
 
+#[cfg(feature = "pqc")]
 use ml_dsa::{MlDsaParams, Signature, VerifyingKey};
 
+#[cfg(feature = "pqc")]
 use super::{BuilderError, SignatureScheme};
 use crate::{
     ML_DSA_44_ALGORITHM_IDENTIFIER, ML_DSA_65_ALGORITHM_IDENTIFIER, ML_DSA_87_ALGORITHM_IDENTIFIER,
@@ -33,6 +35,15 @@ impl Variant {
         self.algorithm_der().split_at(4).1 // Skip the SEQUENCE and OBJECT IDENTIFIER headers.
     }
 
+    pub(super) const fn public_key_len(self) -> usize {
+        match self {
+            Self::MlDsa44 => 1312,
+            Self::MlDsa65 => 1952,
+            Self::MlDsa87 => 2592,
+        }
+    }
+
+    #[cfg(feature = "pqc")]
     pub(super) const fn scheme(self) -> SignatureScheme {
         match self {
             Self::MlDsa44 => SignatureScheme::MlDsa44,
@@ -42,11 +53,13 @@ impl Variant {
     }
 }
 
+#[cfg(feature = "pqc")]
 pub(super) fn decode_public<P: MlDsaParams>(bytes: &[u8]) -> Result<VerifyingKey<P>, BuilderError> {
     let encoded = bytes.try_into().map_err(|_| BuilderError::InvalidKey)?;
     Ok(VerifyingKey::decode(encoded))
 }
 
+#[cfg(feature = "pqc")]
 pub(super) fn verify<P: MlDsaParams>(
     key: &VerifyingKey<P>,
     message: &[u8],
@@ -61,7 +74,10 @@ pub(super) fn verify<P: MlDsaParams>(
         .ok_or(BuilderError::InvalidSignature)
 }
 
-#[cfg(feature = "pki")]
+#[cfg(all(feature = "pki", feature = "pqc"))]
+mod expanded_check;
+
+#[cfg(all(feature = "pki", feature = "pqc"))]
 mod private {
     use ml_dsa::{
         ExpandedSigningKey, ExpandedSigningKeyBytes, Keypair as _, Seed, SigningKey,
@@ -119,9 +135,11 @@ mod private {
                     if !valid_short_coefficients(bytes, P::K::USIZE) {
                         return Err(BuilderError::InvalidKey);
                     }
-                    Ok(Self::Expanded(Box::new(ExpandedSigningKey::from_expanded(
-                        encoded,
-                    ))))
+                    let key = Box::new(ExpandedSigningKey::from_expanded(encoded));
+                    if !super::expanded_check::is_consistent(encoded, &key.verifying_key()) {
+                        return Err(BuilderError::InvalidKey);
+                    }
+                    Ok(Self::Expanded(key))
                 }
             }
         }
@@ -221,8 +239,8 @@ mod private {
     }
 }
 
-#[cfg(feature = "pki")]
+#[cfg(all(feature = "pki", feature = "pqc"))]
 pub(super) use private::MldsaPrivate;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "pqc"))]
 mod tests;

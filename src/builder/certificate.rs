@@ -8,7 +8,7 @@ use super::{
 };
 #[cfg(feature = "pki")]
 use super::{PrivateKey, VerifiedCertificateRequest, extensions::RequestedExtensions};
-use crate::der::{DerError, parse_algorithm_identifier};
+use crate::der::DerError;
 #[cfg(feature = "pki")]
 use crate::der::{
     encode_x509_time, write_constructed, write_integer_unsigned, write_sequence, write_tlv,
@@ -17,6 +17,9 @@ use crate::der::{
 use crate::pem;
 #[cfg(feature = "pki")]
 use time::OffsetDateTime;
+
+#[cfg(test)]
+mod tests;
 
 #[cfg(feature = "pem")]
 const LABEL: &str = "CERTIFICATE";
@@ -57,6 +60,7 @@ impl Certificate {
     /// # Errors
     /// Rejects malformed DER, unsupported structure, inconsistent signature
     /// identifiers, duplicate extension OIDs, and input over the size or count limits.
+    /// Rejects ML-DSA subject keys or Key Usage that violate RFC 9881.
     pub fn from_der(der: &[u8]) -> Result<Self, BuilderError> {
         let index = CertificateIndex::parse(der).map_err(|_| BuilderError::InvalidCertificate)?;
         Ok(Self {
@@ -278,8 +282,15 @@ impl CertificateIndex {
         let subject = wire::seq(&mut tbs)?;
         name::validate(subject.content)?;
         let spki = wire::seq(&mut tbs)?;
-        validate_spki_structure(spki.content)?;
+        let mldsa_subject = wire::parse_spki(spki.content)?.mldsa.is_some();
         let extensions = parse_optional_fields(der, tbs, version)?;
+        if mldsa_subject
+            && extensions
+                .key_usage(der)
+                .is_some_and(|usage| !usage.is_valid_for_mldsa())
+        {
+            return Err(DerError);
+        }
         Ok(Self {
             version,
             serial,
@@ -294,12 +305,6 @@ impl CertificateIndex {
             spki: wire::range(der, spki.encoded),
         })
     }
-}
-
-pub(super) fn validate_spki_structure(mut spki: &[u8]) -> Result<(), DerError> {
-    parse_algorithm_identifier(wire::seq(&mut spki)?).map_err(|()| DerError)?;
-    wire::take(&mut spki, 0, 3, false)?;
-    wire::finish(spki)
 }
 
 fn parse_optional_fields(
@@ -425,7 +430,7 @@ impl Issuer {
     ///
     /// # Errors
     /// Rejects a key mismatch, missing/noncritical CA constraints, missing
-    /// `keyCertSign`, or critical extensions this API does not enforce.
+    /// `keyCertSign`, invalid ML-DSA Key Usage, or critical extensions this API does not enforce.
     pub fn new(certificate: Certificate, private_key: PrivateKey) -> Result<Self, BuilderError> {
         let public = private_key.public_key();
         if !certificate.public_key()?.same_key(&public) {
@@ -435,10 +440,18 @@ impl Issuer {
             .basic_constraints()
             .filter(|bc| bc.is_ca && bc.critical && certificate.subject_der() != [0x30, 0])
             .ok_or(BuilderError::IssuerNotCa)?;
-        if !certificate
-            .key_usage()
-            .is_some_and(|ku| ku.contains(KeyUsage::KEY_CERT_SIGN))
+        let usage = certificate.key_usage().unwrap_or_default();
+        #[cfg(feature = "pqc")]
+        if matches!(
+            public.algorithm(),
+            super::KeyAlgorithm::MlDsa44
+                | super::KeyAlgorithm::MlDsa65
+                | super::KeyAlgorithm::MlDsa87
+        ) && !usage.is_valid_for_mldsa()
         {
+            return Err(BuilderError::InvalidKeyUsage);
+        }
+        if !usage.contains(KeyUsage::KEY_CERT_SIGN) {
             return Err(BuilderError::IssuerLacksKeyCertSign);
         }
         if certificate

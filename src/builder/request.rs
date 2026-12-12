@@ -2,8 +2,7 @@ use std::{fmt, ops::Range};
 
 use super::{
     BuilderError, DistinguishedName, ExtendedKeyUsage, KeyUsage, ParsedExtension, PublicKey,
-    SignatureScheme, SubjectAltName, certificate::validate_spki_structure,
-    extensions::ExtensionIndex, name, wire,
+    SignatureScheme, SubjectAltName, extensions::ExtensionIndex, name, wire,
 };
 #[cfg(feature = "pki")]
 use super::{KeyAlgorithm, PrivateKey, extensions::RequestedExtensions};
@@ -343,7 +342,7 @@ impl RequestIndex {
         let subject = wire::seq(&mut info)?;
         name::validate(subject.content)?;
         let spki = wire::seq(&mut info)?;
-        validate_spki_structure(spki.content)?;
+        wire::parse_spki(spki.content)?;
         let attrs = wire::take(&mut info, 2, 0, true)?;
         wire::finish(info)?;
         let extensions = parse_attributes(der, attrs.content)?;
