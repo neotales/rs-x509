@@ -1,63 +1,95 @@
 # neotales-x509
 
-Issue and inspect X.509 certificates, exchange PKCS#10 requests, and encode PEM. Opt in to SSH certificate transport, OpenSSH CA-pinned verification, or OpenSSH key-pair conversion. This crate does not validate PKIX paths or revocation status.
+Issue X.509 PKI certificates and PKCS#10 requests, inspect certificates, encode strict PEM, and opt in to SSH and OpenSSH conversions.
+
+[![Neotales](https://github.com/neotales/brand/raw/main/assets/logo.png)](https://github.com/neotales/rs-x509)
+
+[![crates.io](https://img.shields.io/crates/v/neotales-x509.svg)](https://crates.io/crates/neotales-x509) [![docs.rs](https://docs.rs/neotales-x509/badge.svg)](https://docs.rs/neotales-x509) [![CI](https://github.com/neotales/rs-x509/actions/workflows/ci.yml/badge.svg)](https://github.com/neotales/rs-x509/actions/workflows/ci.yml)
 
 By [x0craft](https://github.com/x0craft).
 
-![Neotales](https://github.com/neotales/brand/raw/main/assets/logo.png)
-
-**Parse X.509, keep the trust decision.** The identifiers, the wire format, and the places where a certificate is not quite DER are the hard part. This crate does that work. You still choose who to trust.
-
-## Install 📦
+## Install
 
 ```sh
 cargo add neotales-x509
 ```
 
-## Cargo features
+The default features are `pki` and `pem`. Choose `inspect` for inspection without issuance. Optional SSH features are `openssh-bcrypt`, `openssh-cert`, `ssh-mldsa`, `ssh-x509`, `ssh-keypair`, and `ssh-compat` (all SSH features). The issuance samples also need `cargo add time`.
 
-The defaults are `pki` and `pem`. Disable default features for the dependency-free OID catalog or to choose only the capabilities you need.
+## What you can do
 
-| Feature | Capability |
-| --- | --- |
-| `pem` | Bounded PEM blocks and bundles |
-| `inspect` | DER certificate and CSR inspection and signature checks |
-| `pki` | Key generation and import, certificate issuance, and CSR signing; includes `inspect` |
-| `ssh-x509` | Counted RFC 6187 transport and a separate legacy two-string codec |
-| `openssh-cert` | Classical OpenSSH v01 parsing and CA-pinned verification; the `openssh_cert` conversion adapter also requires `inspect` |
-| `ssh-mldsa` | ML-DSA and composite SSH certificate algorithms; includes `openssh-cert` |
-| `openssh-bcrypt` | OpenSSH bcrypt key derivation |
-| `ssh-keypair` | OpenSSH, PKCS#1, and PKCS#8 import and self-signed conversion; includes `pki`, `pem`, and `openssh-bcrypt` |
-| `ssh-compat` | All SSH features |
+**🔐 Issue a private PKI.** Keep each private key with its owner. The bundle contains public certificates in leaf-first order.
 
-## Convert a DER certificate
+```rust
+use neotales_x509::{CertificateBuilder, CertificateChain, DistinguishedName, Issuer, PrivateKey, SubjectAltName, Validity};
+use time::Duration;
 
-The included example takes an RSA or NIST ECDSA leaf in DER and writes a counted RFC 6187 authorized-key record:
-
-```sh
-cargo run --no-default-features --features ssh-x509 --example der_to_authorized_key -- certificate.der
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let validity = Validity::from_now(Duration::days(30))?;
+    let key = PrivateKey::generate_ed25519()?;
+    let root = CertificateBuilder::root_ca(DistinguishedName::new().common_name("Root"), validity).self_sign(&key)?;
+    let root = Issuer::new(root, key)?;
+    let key = PrivateKey::generate_p256()?;
+    let cert = root.issue(&CertificateBuilder::intermediate_ca(DistinguishedName::new().common_name("Intermediate"), validity, Some(0)), &key.public_key())?;
+    let intermediate = Issuer::new(cert, key)?;
+    let key = PrivateKey::generate_p256()?;
+    let profile = CertificateBuilder::tls_server(DistinguishedName::new().common_name("service.example"), vec![SubjectAltName::Dns("service.example".into())], validity);
+    let leaf = intermediate.issue(&profile, &key.public_key())?;
+    leaf.verify_signature_with(&intermediate.public_key())?;
+    let chain = CertificateChain::new(vec![leaf, intermediate.certificate().clone(), root.certificate().clone()])?;
+    println!("{}", chain.to_pem()?);
+    Ok(())
+}
 ```
 
-For existing two-string records, use `ssh::{to_legacy_ssh_wire, from_legacy_ssh_wire, to_legacy_authorized_key, from_legacy_authorized_key}`. These functions preserve the nonstandard legacy format, including its Ed25519 name. RFC 6187 does not define an Ed25519 key algorithm.
+See [the complete hierarchy example](examples/pki_hierarchy.rs) for client issuance and signature checks.
 
-## Verify and convert OpenSSH certificates
+**📝 Create a CSR for a certificate authority, or sign one.** Submit only the CSR PEM to an authority such as step-ca or Vault. Retain the private key locally.
 
-Use `ssh_cert::verify_certificate_with_policy` with your trusted CA key, expected role and principal, and verification time. Critical options are rejected by default. If you allow one, follow `VerificationPolicy`'s enforcement requirements. Pass the verified result to `openssh_cert::verified_openssh_certificate_to_x509_identity` to retain the signer and restrictions. `parse_untrusted_embedded_key` and `untrusted_openssh_certificate_to_x509_identity` check integrity against the embedded key, not against a trusted CA.
+```rust
+use neotales_x509::{CertificateBuilder, CertificateRequest, DistinguishedName, Issuer, PrivateKey, RequestBuilder, SubjectAltName, Validity};
+use time::Duration;
 
-`openssh_cert::x509_to_openssh_certificate` is a raw signer. Authorize the source X.509 certificate, principal mapping, and lifetime before calling it.
-
-## Import an OpenSSH key pair
-
-With `ssh-keypair` enabled, `ssh_keypair_to_x509` imports matching Ed25519, P-256 or balanced RSA keys. It accepts unencrypted OpenSSH containers and legacy bcrypt/AES-256-CTR containers. The result exposes `certificate()`, `private_key()`, and `public_key()`; call `private_key().to_pkcs8_pem()` only when you need an unencrypted, zeroizing export. Never log or print that export.
-
-## Test 🧪
-
-```sh
-cargo test --all-features
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let validity = Validity::from_now(Duration::days(30))?;
+    let ca_key = PrivateKey::generate_ed25519()?;
+    let ca = CertificateBuilder::root_ca(DistinguishedName::new().common_name("CA"), validity).self_sign(&ca_key)?;
+    let issuer = Issuer::new(ca, ca_key)?;
+    let key = PrivateKey::generate_p256()?;
+    let request = RequestBuilder::new(DistinguishedName::new().common_name("service.example"))
+        .add_san(SubjectAltName::Dns("service.example".into())).sign(&key)?;
+    let submission = request.to_pem()?;
+    let verified = CertificateRequest::from_pem(&submission)?.verify_signature()?;
+    let approved = CertificateBuilder::tls_server(DistinguishedName::new().common_name("service.example"), vec![SubjectAltName::Dns("service.example".into())], validity);
+    let certificate = issuer.issue_request(&verified, &approved)?;
+    assert!(certificate.public_key()?.same_key(&key.public_key()));
+    certificate.verify_signature_with(&issuer.public_key())?;
+    Ok(())
+}
 ```
 
-The Unix interop tests require OpenSSH `ssh-keygen` on `PATH`.
+The CA must independently approve the subject and SAN. `verify_signature` proves key possession, not domain or identity authorization; `verify_signature_with` checks one signature, not full RFC 5280 chain validation. See [the CSR example](examples/csr_and_issue.rs).
 
-## Licence 📜
+**📄 Inspect certificates and encode strict PEM.** `decode_der` checks structural DER; `encode` does not validate its input.
 
-MIT. See [LICENSE.md](LICENSE.md).
+```rust
+use neotales_x509::{Certificate, pem};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let input = std::fs::read_to_string("certificate.pem")?;
+    let cert = Certificate::from_pem(&input)?;
+    println!("{:?}", cert.subject()?);
+    let block = pem::encode("CERTIFICATE", cert.as_der())?;
+    let der = pem::decode_der(&block, "CERTIFICATE")?;
+    let bundle = pem::encode_bundle("CERTIFICATE", [der.as_slice()])?;
+    let decoded = pem::decode_der_bundle(&bundle, "CERTIFICATE")?;
+    assert_eq!(decoded[0], der);
+    Ok(())
+}
+```
+
+**🔑 Convert and verify SSH certificates and keys (opt-in features).** `openssh-cert` enables `ssh_cert::verify_certificate_with_policy`; with `inspect` it also enables `openssh_cert`. `ssh-x509` enables `ssh::to_rfc6187_wire` and the distinct legacy two-string `ssh::to_legacy_ssh_wire`, which is not RFC 6187. `ssh-keypair` enables `ssh_keypair`; `openssh-bcrypt` enables `openssh_bcrypt`. See [the DER conversion example](examples/der_to_authorized_key.rs).
+
+## Licence
+
+[MIT](LICENSE.md)

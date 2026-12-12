@@ -117,7 +117,7 @@ pub struct OpenSshCertRequest {
 /// boundaries, obtain it only from the CA-verified conversion path.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct X509Identity {
-    /// A DER SubjectPublicKeyInfo for the certified key.
+    /// A DER `SubjectPublicKeyInfo` for the certified key.
     pub subject_public_key_info: Vec<u8>,
     /// Whether the certificate is for a user or host.
     pub certificate_type: OpenSshCertificateKind,
@@ -272,7 +272,7 @@ pub fn to_wire(certificate: &OpenSshCertificate) -> Vec<u8> {
 
 /// Recovers an **untrusted** public identity and metadata from an OpenSSH certificate.
 ///
-/// This function emits a DER SubjectPublicKeyInfo, not a signed X.509
+/// This function emits a DER `SubjectPublicKeyInfo`, not a signed X.509
 /// certificate. It checks the signature using only the key from the blob.
 /// Do not use its result for authentication.
 ///
@@ -280,7 +280,7 @@ pub fn to_wire(certificate: &OpenSshCertificate) -> Vec<u8> {
 ///
 /// Returns an error for malformed or unsupported OpenSSH certificates, a bad
 /// signature, or a certified key that cannot be represented as a DER
-/// SubjectPublicKeyInfo.
+/// `SubjectPublicKeyInfo`.
 pub fn untrusted_openssh_certificate_to_x509_identity(
     wire: &[u8],
 ) -> Result<X509Identity, OpenSshCertError> {

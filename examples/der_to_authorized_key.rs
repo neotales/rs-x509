@@ -1,4 +1,8 @@
 //! Print the RFC 6187 authorized-key line for a DER X.509 certificate.
+//!
+//! RFC 6187 uses counted certificate and OCSP lists. The separate legacy
+//! two-string format is not RFC 6187; use the `ssh::to_legacy_*` functions
+//! only when compatibility with that format is required.
 
 use neotales_x509::ssh::{Rfc6187Chain, to_rfc6187_authorized_key};
 

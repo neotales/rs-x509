@@ -398,7 +398,7 @@ dependencies = [
 
 [[package]]
 name = "neotales-x509"
-version = "0.0.0-alpha.7"
+version = "0.1.0"
 dependencies = [
  "aes",
  "base64",

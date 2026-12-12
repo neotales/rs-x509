@@ -1,14 +1,14 @@
 [package]
 name = "neotales-x509"
-description = "X.509 certificate identifiers, parsing and generation, and the SSH wire conversions for certificates and keys"
-version = "0.0.0-alpha.7"
+description = "X.509 PKI issuance, CSR and certificate inspection, strict PEM, OIDs, and optional SSH and OpenSSH conversions"
+version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT"
 repository = "https://github.com/neotales/rs-x509"
 authors = ["x0craft"]
 readme = "README.md"
-keywords = ["x509", "certificate", "ssh", "pkcs8", "ed25519"]
+keywords = ["x509", "pki", "csr", "certificate", "ssh"]
 categories = ["cryptography", "network-programming"]
 
 [features]
@@ -47,6 +47,14 @@ zeroize = { version = "1.9.2", optional = true }
 [[example]]
 name = "der_to_authorized_key"
 required-features = ["ssh-x509"]
+
+[[example]]
+name = "pki_hierarchy"
+required-features = ["pki", "pem"]
+
+[[example]]
+name = "csr_and_issue"
+required-features = ["pki", "pem"]
 
 [lints.rust]
 unsafe_code = "forbid"

@@ -1,8 +1,4 @@
 #![forbid(unsafe_code)]
-#![allow(
-    clippy::doc_markdown,
-    reason = "algorithm names in this catalog are proper nouns, not Rust items"
-)]
 
 //! X.509 certificate issuance and inspection, PKCS#10 requests, and SSH codecs.
 //!
@@ -11,6 +7,8 @@
 //! `CertificateBuilder` profile to `Issuer::issue_request`. Neither proof
 //! of possession nor a certificate signature check establishes trust.
 //! SSH conversion is available separately in the SSH modules.
+//! Default features are `pki` and `pem`; `inspect` provides inspection alone.
+//! SSH and `OpenSSH` modules require their respective opt-in features.
 //!
 //! ## Issue a leaf under a private CA
 //!
@@ -48,16 +46,33 @@
 //! ```
 //! # #[cfg(all(feature = "pki", feature = "pem"))]
 //! # fn main() -> Result<(), neotales_x509::BuilderError> {
-//! use neotales_x509::{CertificateRequest, DistinguishedName, PrivateKey, RequestBuilder};
+//! use neotales_x509::{
+//!     CertificateBuilder, CertificateRequest, DistinguishedName, Issuer, PrivateKey,
+//!     RequestBuilder, SubjectAltName, Validity,
+//! };
+//! use time::Duration;
 //!
 //! let key = PrivateKey::generate_p384()?;
-//! let request = RequestBuilder::new(DistinguishedName::new().common_name("Example"))
+//! let request = RequestBuilder::new(DistinguishedName::new().common_name("service.example"))
+//!     .add_san(SubjectAltName::Dns("service.example".into()))
 //!     .sign(&key)?;
 //! let submission = request.to_pem()?; // Send the request, not the retained key.
 //!
+//! let validity = Validity::from_now(Duration::days(30))?;
+//! let ca_key = PrivateKey::generate_ed25519()?;
+//! let ca = CertificateBuilder::root_ca(
+//!     DistinguishedName::new().common_name("Example CA"), validity,
+//! ).self_sign(&ca_key)?;
+//! let issuer = Issuer::new(ca, ca_key)?;
 //! let verified = CertificateRequest::from_pem(&submission)?.verify_signature()?;
-//! assert!(verified.public_key().same_key(&key.public_key()));
-//! // A CA still decides which name, usages, and extensions to approve.
+//! // The CA independently authorizes the subject and SAN.
+//! let approved = CertificateBuilder::tls_server(
+//!     DistinguishedName::new().common_name("service.example"),
+//!     vec![SubjectAltName::Dns("service.example".into())], validity,
+//! );
+//! let certificate = issuer.issue_request(&verified, &approved)?;
+//! assert!(certificate.public_key()?.same_key(&key.public_key()));
+//! certificate.verify_signature_with(&issuer.public_key())?;
 //! # Ok(())
 //! # }
 //! # #[cfg(not(all(feature = "pki", feature = "pem")))]
@@ -173,6 +188,10 @@ pub const EXTENDED_KEY_USAGE: &str = "2.5.29.37";
 pub const AUTHORITY_INFO_ACCESS: &str = "1.3.6.1.5.5.7.1.1";
 
 /// Extended key usage and related object identifiers from the established object identifier set.
+#[allow(
+    clippy::doc_markdown,
+    reason = "algorithm names in this catalog are proper nouns, not Rust items"
+)]
 pub mod oids {
     /// Windows Update (`1.3.6.1.4.1.311.76.6.1`).
     pub const WINDOWS_UPDATE: &str = "1.3.6.1.4.1.311.76.6.1";
