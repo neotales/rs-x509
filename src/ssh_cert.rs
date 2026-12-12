@@ -797,18 +797,6 @@ fn parse_certificate_internal(input: &[u8]) -> Result<ParsedCertificate, Certifi
     })
 }
 
-fn is_positive_mpint(value: &[u8]) -> bool {
-    value.first().is_some_and(|byte| byte & 0x80 == 0)
-}
-
-fn write_positive_mpint(writer: &mut Writer, value: &[u8]) -> Result<(), WireError> {
-    let mut positive = value.to_vec();
-    if positive.first().is_some_and(|byte| byte & 0x80 != 0) {
-        positive.insert(0, 0);
-    }
-    writer.write_mpint(positive.as_slice())
-}
-
 fn parse_subject_public_key(
     reader: &mut Reader<'_>,
     algorithm: CertificateAlgorithm,
@@ -869,12 +857,9 @@ fn parse_subject_public_key(
             })
         }
         CertificateAlgorithm::Rsa => {
-            let exponent = reader.read_mpint()?.to_vec();
-            let modulus = reader.read_mpint()?.to_vec();
-            if !is_positive_mpint(&exponent) || !is_positive_mpint(&modulus) {
-                return Err(CertificateError::InvalidPublicKey);
-            }
-            let (blob, _public_key) = decode_rsa_components(&exponent, &modulus)?;
+            let exponent = read_rsa_component(reader)?;
+            let modulus = read_rsa_component(reader)?;
+            let (blob, _public_key) = decode_rsa_components(exponent, modulus)?;
             Ok(SubjectPublicKey {
                 blob,
                 ed25519_point: None,
@@ -1365,27 +1350,21 @@ fn decode_rsa_components(
     modulus: &[u8],
 ) -> Result<(Vec<u8>, rsa::PublicKey), CertificateError> {
     let key = rsa::PublicKey::new_with_size_limits(
-        rsa_uint_from_be(positive_mpint_magnitude(modulus)?)?,
-        rsa_uint_from_be(positive_mpint_magnitude(exponent)?)?,
+        rsa_uint_from_be(modulus)?,
+        rsa_uint_from_be(exponent)?,
         1024..=16_384,
     )
     .map_err(|_| CertificateError::InvalidPublicKey)?;
     Ok((encode_rsa_blob(&key)?, key))
 }
 
-fn positive_mpint_magnitude(value: &[u8]) -> Result<&[u8], CertificateError> {
-    if !is_positive_mpint(value) {
-        return Err(CertificateError::InvalidPublicKey);
-    }
-    let magnitude = if value.first() == Some(&0) {
-        value.get(1..).ok_or(CertificateError::InvalidPublicKey)?
-    } else {
-        value
-    };
-    if magnitude.is_empty() {
-        return Err(CertificateError::InvalidPublicKey);
-    }
-    Ok(magnitude)
+fn read_rsa_component<'a>(reader: &mut Reader<'a>) -> Result<&'a [u8], CertificateError> {
+    reader
+        .read_positive_mpint_magnitude()
+        .map_err(|error| match error {
+            WireError::NonPositiveMpint => CertificateError::InvalidPublicKey,
+            other => other.into(),
+        })
 }
 
 fn rsa_uint_from_be(bytes: &[u8]) -> Result<rsa::BoxedUint, CertificateError> {
@@ -1398,20 +1377,20 @@ fn decode_rsa_public_key(blob: &[u8]) -> Result<(Vec<u8>, PublicKeyKind), Certif
     if algorithm != SSH_RSA.as_bytes() {
         return Err(CertificateError::UnsupportedAlgorithm);
     }
-    let exponent = reader.read_mpint()?.to_vec();
-    let modulus = reader.read_mpint()?.to_vec();
+    let exponent = read_rsa_component(&mut reader)?;
+    let modulus = read_rsa_component(&mut reader)?;
     if !reader.is_empty() {
         return Err(CertificateError::TrailingData);
     }
-    let (canonical_blob, key) = decode_rsa_components(&exponent, &modulus)?;
+    let (canonical_blob, key) = decode_rsa_components(exponent, modulus)?;
     Ok((canonical_blob, PublicKeyKind::Rsa(key)))
 }
 
 fn encode_rsa_blob(key: &rsa::PublicKey) -> Result<Vec<u8>, CertificateError> {
     let mut writer = Writer::new();
     writer.write_string(SSH_RSA)?;
-    write_positive_mpint(&mut writer, &rsa_uint_to_be(key.e()))?;
-    write_positive_mpint(&mut writer, &rsa_uint_to_be(key.n().as_ref()))?;
+    writer.write_positive_mpint(&rsa_uint_to_be(key.e()))?;
+    writer.write_positive_mpint(&rsa_uint_to_be(key.n().as_ref()))?;
     Ok(writer.into_bytes())
 }
 
@@ -1623,19 +1602,13 @@ fn decode_ecdsa_scalars<const N: usize>(
 fn read_positive_scalar<const N: usize>(
     reader: &mut Reader<'_>,
 ) -> Result<[u8; N], CertificateError> {
-    let encoded = reader.read_mpint()?;
-    let Some(first) = encoded.first().copied() else {
-        return Err(CertificateError::InvalidSignature);
-    };
-    if first & 0x80 != 0 {
-        return Err(CertificateError::InvalidSignature);
-    }
-    let magnitude = if encoded.len() == N + 1 && encoded.first() == Some(&0) {
-        encoded.get(1..).ok_or(CertificateError::InvalidSignature)?
-    } else {
-        encoded
-    };
-    if magnitude.is_empty() || magnitude.len() > N {
+    let magnitude = reader
+        .read_positive_mpint_magnitude()
+        .map_err(|error| match error {
+            WireError::NonPositiveMpint => CertificateError::InvalidSignature,
+            other => other.into(),
+        })?;
+    if magnitude.len() > N {
         return Err(CertificateError::InvalidSignature);
     }
     let mut scalar = [0_u8; N];
@@ -1826,8 +1799,8 @@ mod composite_pqc_tests {
             let (r, s) = s2.split_bytes();
             let mut csig = s1.encode().to_vec();
             let mut ec_w = Writer::new();
-            write_positive_mpint(&mut ec_w, &r).unwrap();
-            write_positive_mpint(&mut ec_w, &s).unwrap();
+            ec_w.write_positive_mpint(&r).unwrap();
+            ec_w.write_positive_mpint(&s).unwrap();
             csig.extend_from_slice(&ec_w.into_bytes());
             let mut w = Writer::new();
             w.write_string(SSH_MLDSA87_P384).unwrap();

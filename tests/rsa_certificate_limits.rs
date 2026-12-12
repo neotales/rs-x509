@@ -1,6 +1,14 @@
 //! Public-parser coverage for canonical OpenSSH RSA certificates and size limits.
 
 use neotales_x509::ssh_cert::{CertificateError, SSH_RSA, SSH_RSA_CERT_V01, parse_certificate};
+use neotales_x509::{
+    CertificateBuilder, DistinguishedName,
+    openssh_cert::{
+        CertifiedPublicKey, OpenSshCertKind, OpenSshCertRequest,
+        openssh_certificate_to_x509_identity, parse, to_wire, x509_to_openssh_certificate,
+    },
+};
+use x509_parser::parse_x509_certificate;
 
 fn ssh_string(bytes: &[u8]) -> Vec<u8> {
     let mut output = u32::try_from(bytes.len())
@@ -121,4 +129,35 @@ fn public_certificate_parser_rejects_noncanonical_and_negative_rsa_mpints() {
             Err(CertificateError::InvalidPublicKey)
         );
     }
+}
+
+#[test]
+fn legacy_conversion_round_trips_a_high_bit_rsa_modulus() {
+    let key_pair = CertificateBuilder::new()
+        .subject(DistinguishedName::new().common_name("test.example"))
+        .generate_rsa(2048)
+        .unwrap()
+        .build()
+        .unwrap();
+    let der = &key_pair.certificate.der;
+    let request = OpenSshCertRequest {
+        kind: OpenSshCertKind::Host,
+        serial: 1,
+        key_id: "test".into(),
+        principals: vec!["test.example".into()],
+        nonce: vec![0x7e; 32],
+        critical_options: Vec::new(),
+        extensions: Vec::new(),
+    };
+    let wire = x509_to_openssh_certificate(der, &request, &[0xa5; 32]).unwrap();
+    let certificate = parse(&wire).unwrap();
+    let CertifiedPublicKey::Rsa { modulus, .. } = &certificate.certified_key else {
+        panic!("expected an RSA key");
+    };
+    assert_eq!(modulus.len(), 256);
+    assert!(modulus[0] >= 0x80);
+    assert_eq!(to_wire(&certificate).unwrap(), wire);
+    let identity = openssh_certificate_to_x509_identity(&wire).unwrap();
+    let (_, x509) = parse_x509_certificate(der).unwrap();
+    assert_eq!(identity.subject_public_key_info, x509.public_key().raw);
 }

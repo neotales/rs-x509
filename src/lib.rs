@@ -14,6 +14,7 @@
 //! contain a private key.
 
 pub mod builder;
+pub(crate) mod der;
 pub mod openssh_cert;
 pub mod pem;
 pub mod ssh;

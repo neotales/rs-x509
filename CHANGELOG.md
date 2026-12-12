@@ -5,6 +5,22 @@ All notable changes to `neotales-x509` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- Added bounded PEM bundles, zeroizing PEM output, and caller-buffer and explicit-budget OpenSSH bcrypt derivation.
+
+### Changed
+
+- OpenSSH bcrypt derivation now returns `Zeroizing<Vec<u8>>` and defaults to a 4,096-round limit. Use `derive_key_with_max_rounds` for trusted offline data that needs a higher budget.
+- PEM accepts LF and CRLF with ASCII whitespace only. Invalid requested labels and mismatched input labels are distinct errors.
+
+### Security
+
+- Unified structural DER checks across PEM and X.509 conversion, compare builder extension OIDs by canonical identity, and reject noncanonical SSH `mpint` encodings.
+- Bound PEM input before allocating, avoid growing private PEM buffers, and explicitly enable zeroization for the Blowfish key schedule and SHA-2 state.
+
 ## [0.0.0-alpha.7] - 2026-12-10
 
 ### Security

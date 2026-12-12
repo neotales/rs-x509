@@ -2,99 +2,28 @@
 
 use std::net::IpAddr;
 
-use time::{Month, OffsetDateTime};
+use time::OffsetDateTime;
 
 use super::BuilderError;
+use crate::der::{
+    DerError, Oid, encode_x509_time, has_tag, next_tlv, parse_algorithm_identifier, validated_tlv,
+    write_bit_string_with_unused, write_constructed, write_ia5_string, write_integer_unsigned,
+    write_octet_string, write_oid, write_printable_string, write_sequence, write_tlv,
+    write_utf8_string,
+};
 
 const TAG_BOOLEAN: u8 = 0x01;
-const TAG_INTEGER: u8 = 0x02;
-const TAG_BIT_STRING: u8 = 0x03;
-const TAG_OCTET_STRING: u8 = 0x04;
 const TAG_NULL: u8 = 0x05;
-const TAG_OID: u8 = 0x06;
-const TAG_UTF8_STRING: u8 = 0x0c;
-const TAG_PRINTABLE_STRING: u8 = 0x13;
-const TAG_IA5_STRING: u8 = 0x16;
-const TAG_UTC_TIME: u8 = 0x17;
-const TAG_GENERALIZED_TIME: u8 = 0x18;
-const TAG_SEQUENCE: u8 = 0x30;
 const TAG_SET: u8 = 0x31;
-
-/// Validates a dotted-decimal OID string and returns its DER value octets.
-pub(crate) fn encode_oid_value(oid: &str) -> Result<Vec<u8>, BuilderError> {
-    if oid.is_empty() {
-        return Err(BuilderError::InvalidOid);
-    }
-    let mut arcs = Vec::new();
-    for part in oid.split('.') {
-        if part.is_empty() || (part.len() > 1 && part.starts_with('0')) {
-            return Err(BuilderError::InvalidOid);
-        }
-        let value = part.parse::<u64>().map_err(|_| BuilderError::InvalidOid)?;
-        arcs.push(value);
-    }
-    if arcs.len() < 2 {
-        return Err(BuilderError::InvalidOid);
-    }
-    let first = arcs[0];
-    let second = arcs[1];
-    if first > 2 || (first < 2 && second >= 40) {
-        return Err(BuilderError::InvalidOid);
-    }
-    let combined = first
-        .checked_mul(40)
-        .and_then(|v| v.checked_add(second))
-        .ok_or(BuilderError::InvalidOid)?;
-    let mut out = Vec::with_capacity(arcs.len() * 2);
-    push_base128(&mut out, combined);
-    for &arc in &arcs[2..] {
-        push_base128(&mut out, arc);
-    }
-    Ok(out)
-}
-
-fn push_base128(out: &mut Vec<u8>, mut value: u64) {
-    let mut buf = [0_u8; 10];
-    let mut idx = buf.len();
-    loop {
-        idx -= 1;
-        buf[idx] = u8::try_from(value & 0x7f).unwrap_or(0);
-        value >>= 7;
-        if value == 0 {
-            break;
-        }
-    }
-    for (pos, byte) in buf[idx..].iter().enumerate() {
-        let is_last = idx + pos == buf.len() - 1;
-        out.push(if is_last { *byte } else { *byte | 0x80 });
-    }
-}
 
 pub(crate) fn tlv(tag: u8, value: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(1 + 5 + value.len());
-    out.push(tag);
-    push_length(&mut out, value.len());
-    out.extend_from_slice(value);
+    write_tlv(&mut out, tag, value);
     out
 }
 
-fn push_length(out: &mut Vec<u8>, len: usize) {
-    if len < 128 {
-        out.push(u8::try_from(len).unwrap_or(0));
-        return;
-    }
-    let bytes = len.to_be_bytes();
-    let first_nonzero = bytes
-        .iter()
-        .position(|b| *b != 0)
-        .unwrap_or(bytes.len() - 1);
-    let octets = &bytes[first_nonzero..];
-    out.push(0x80 | u8::try_from(octets.len()).unwrap_or(0));
-    out.extend_from_slice(octets);
-}
-
 pub(crate) fn sequence(inner: &[u8]) -> Vec<u8> {
-    tlv(TAG_SEQUENCE, inner)
+    tlv(0x30, inner)
 }
 
 pub(crate) fn set(inner: &[u8]) -> Vec<u8> {
@@ -109,190 +38,107 @@ pub(crate) fn implicit_primitive(tag_num: u8, inner: &[u8]) -> Vec<u8> {
     tlv(0x80 | (tag_num & 0x1f), inner)
 }
 
-pub(crate) fn boolean(value: bool) -> Vec<u8> {
-    tlv(TAG_BOOLEAN, &[if value { 0xff } else { 0x00 }])
-}
-
 pub(crate) fn null() -> Vec<u8> {
     tlv(TAG_NULL, &[])
 }
 
 pub(crate) fn octet_string(bytes: &[u8]) -> Vec<u8> {
-    tlv(TAG_OCTET_STRING, bytes)
+    let mut out = Vec::with_capacity(6 + bytes.len());
+    write_octet_string(&mut out, bytes);
+    out
 }
 
 pub(crate) fn bit_string(bytes: &[u8], unused_bits: u8) -> Vec<u8> {
-    let mut payload = Vec::with_capacity(1 + bytes.len());
-    payload.push(unused_bits);
-    payload.extend_from_slice(bytes);
-    tlv(TAG_BIT_STRING, &payload)
+    let mut out = Vec::with_capacity(7 + bytes.len());
+    write_bit_string_with_unused(&mut out, bytes, unused_bits);
+    out
 }
 
 pub(crate) fn oid(oid_str: &str) -> Result<Vec<u8>, BuilderError> {
-    let encoded = encode_oid_value(oid_str)?;
-    Ok(tlv(TAG_OID, &encoded))
+    let oid = Oid::parse(oid_str).map_err(|DerError| BuilderError::InvalidOid)?;
+    Ok(oid_tlv(oid.as_bytes()))
+}
+
+pub(crate) fn oid_tlv(oid: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(oid.len() + 6);
+    write_oid(&mut out, oid);
+    out
 }
 
 pub(crate) fn positive_integer(bytes: &[u8]) -> Vec<u8> {
-    let trimmed = match bytes.iter().position(|b| *b != 0) {
-        Some(idx) => &bytes[idx..],
-        None => return tlv(TAG_INTEGER, &[0x00]),
-    };
-    if trimmed[0] & 0x80 != 0 {
-        let mut padded = Vec::with_capacity(1 + trimmed.len());
-        padded.push(0x00);
-        padded.extend_from_slice(trimmed);
-        tlv(TAG_INTEGER, &padded)
-    } else {
-        tlv(TAG_INTEGER, trimmed)
-    }
+    let mut out = Vec::with_capacity(bytes.len() + 7);
+    write_integer_unsigned(&mut out, bytes);
+    out
 }
 
 pub(crate) fn utf8_string(value: &str) -> Vec<u8> {
-    tlv(TAG_UTF8_STRING, value.as_bytes())
+    let mut out = Vec::with_capacity(value.len() + 6);
+    write_utf8_string(&mut out, value);
+    out
 }
 
 pub(crate) fn printable_string(value: &str) -> Result<Vec<u8>, BuilderError> {
-    if value.is_empty()
-        || !value.bytes().all(|b| {
-            b.is_ascii_alphanumeric()
-                || matches!(
-                    b,
-                    b' ' | b'\''
-                        | b'('
-                        | b')'
-                        | b'+'
-                        | b','
-                        | b'-'
-                        | b'.'
-                        | b'/'
-                        | b':'
-                        | b'='
-                        | b'?'
-                )
-        })
-    {
+    if value.is_empty() {
         return Err(BuilderError::InvalidDistinguishedName);
     }
-    Ok(tlv(TAG_PRINTABLE_STRING, value.as_bytes()))
+    let mut out = Vec::with_capacity(value.len() + 6);
+    write_printable_string(&mut out, value)
+        .map_err(|DerError| BuilderError::InvalidDistinguishedName)?;
+    Ok(out)
 }
 
 pub(crate) fn ia5_string(value: &str) -> Result<Vec<u8>, BuilderError> {
-    if !value.is_ascii() {
-        return Err(BuilderError::InvalidSan);
-    }
-    Ok(tlv(TAG_IA5_STRING, value.as_bytes()))
+    let mut out = Vec::with_capacity(value.len() + 6);
+    write_ia5_string(&mut out, value).map_err(|DerError| BuilderError::InvalidSan)?;
+    Ok(out)
 }
 
-pub(crate) fn encode_time(dt: OffsetDateTime) -> Result<Vec<u8>, BuilderError> {
-    let utc = dt.to_offset(time::UtcOffset::UTC);
-    let year = utc.year();
-    let month = month_number(utc.month());
-    let day = utc.day();
-    let hour = utc.hour();
-    let minute = utc.minute();
-    let second = utc.second();
-    if (1950..=2049).contains(&year) {
-        let yy = u8::try_from(year.rem_euclid(100)).map_err(|_| BuilderError::Encoding)?;
-        let formatted = format!("{yy:02}{month:02}{day:02}{hour:02}{minute:02}{second:02}Z");
-        Ok(tlv(TAG_UTC_TIME, formatted.as_bytes()))
-    } else if (0..=9999).contains(&year) {
-        let formatted = format!("{year:04}{month:02}{day:02}{hour:02}{minute:02}{second:02}Z");
-        Ok(tlv(TAG_GENERALIZED_TIME, formatted.as_bytes()))
-    } else {
-        Err(BuilderError::Encoding)
-    }
-}
-
-const fn month_number(month: Month) -> u8 {
-    match month {
-        Month::January => 1,
-        Month::February => 2,
-        Month::March => 3,
-        Month::April => 4,
-        Month::May => 5,
-        Month::June => 6,
-        Month::July => 7,
-        Month::August => 8,
-        Month::September => 9,
-        Month::October => 10,
-        Month::November => 11,
-        Month::December => 12,
-    }
+pub(crate) fn encode_time(out: &mut Vec<u8>, dt: OffsetDateTime) -> Result<(), BuilderError> {
+    encode_x509_time(out, dt).map_err(|_| BuilderError::Encoding)
 }
 
 /// Extracts the inner bytes (without the unused-bits byte) of the `BIT STRING`
 /// inside a DER `SubjectPublicKeyInfo` structure (`SEQUENCE { alg, BIT STRING }`).
 pub(crate) fn spki_bitstring_bytes(spki_der: &[u8]) -> Result<&[u8], BuilderError> {
-    let outer = expect_tlv(spki_der, TAG_SEQUENCE)?;
-    let rest = skip_tlv(outer)?;
-    let bit_str = expect_tlv(rest, TAG_BIT_STRING)?;
-    let (&unused, body) = bit_str.split_first().ok_or(BuilderError::InvalidKey)?;
-    if unused != 0 || body.is_empty() {
+    let outer = validated_tlv(spki_der).map_err(|DerError| BuilderError::InvalidKey)?;
+    if !has_tag(outer, 0, 16, true) {
         return Err(BuilderError::InvalidKey);
     }
-    Ok(body)
+    let mut fields = outer.content;
+    let algorithm = next_tlv(&mut fields).map_err(|()| BuilderError::InvalidKey)?;
+    parse_algorithm_identifier(algorithm).map_err(|()| BuilderError::InvalidKey)?;
+    let bits = next_tlv(&mut fields).map_err(|()| BuilderError::InvalidKey)?;
+    if has_tag(bits, 0, 3, false)
+        && fields.is_empty()
+        && let [0, body @ ..] = bits.content
+        && !body.is_empty()
+    {
+        return Ok(body);
+    }
+    Err(BuilderError::InvalidKey)
 }
 
-fn read_tlv(input: &[u8]) -> Result<(u8, &[u8], &[u8]), BuilderError> {
-    let (&tag, rest) = input.split_first().ok_or(BuilderError::Encoding)?;
-    let (&first_len, rest) = rest.split_first().ok_or(BuilderError::Encoding)?;
-    let (len, after_len) = if first_len & 0x80 == 0 {
-        (usize::from(first_len), rest)
-    } else {
-        let count = usize::from(first_len & 0x7f);
-        if count == 0 || count > std::mem::size_of::<usize>() || rest.len() < count {
-            return Err(BuilderError::Encoding);
+pub(crate) fn write_extension(out: &mut Vec<u8>, oid: &[u8], critical: bool, value_der: &[u8]) {
+    write_sequence(out, |out| {
+        write_oid(out, oid);
+        if critical {
+            write_tlv(out, TAG_BOOLEAN, &[0xff]);
         }
-        let mut len_val = 0_usize;
-        for &b in &rest[..count] {
-            len_val = (len_val << 8) | usize::from(b);
-        }
-        (len_val, &rest[count..])
-    };
-    if after_len.len() < len {
-        return Err(BuilderError::Encoding);
-    }
-    let (value, trailing) = after_len.split_at(len);
-    Ok((tag, value, trailing))
-}
-
-fn expect_tlv(input: &[u8], expected_tag: u8) -> Result<&[u8], BuilderError> {
-    let (tag, value, trailing) = read_tlv(input)?;
-    if tag != expected_tag || !trailing.is_empty() {
-        return Err(BuilderError::Encoding);
-    }
-    Ok(value)
-}
-
-fn skip_tlv(input: &[u8]) -> Result<&[u8], BuilderError> {
-    let (_, _, trailing) = read_tlv(input)?;
-    Ok(trailing)
-}
-
-pub(crate) fn encode_extension(
-    oid_str: &str,
-    critical: bool,
-    value_der: &[u8],
-) -> Result<Vec<u8>, BuilderError> {
-    let mut inner = Vec::new();
-    inner.extend_from_slice(&oid(oid_str)?);
-    if critical {
-        inner.extend_from_slice(&boolean(true));
-    }
-    inner.extend_from_slice(&octet_string(value_der));
-    Ok(sequence(&inner))
+        write_octet_string(out, value_der);
+    });
 }
 
 pub(crate) fn encode_basic_constraints(is_ca: bool, path_len: Option<u32>) -> Vec<u8> {
-    let mut inner = Vec::new();
-    if is_ca {
-        inner.extend_from_slice(&boolean(true));
-    }
-    if let Some(n) = path_len {
-        inner.extend_from_slice(&positive_integer(&n.to_be_bytes()));
-    }
-    sequence(&inner)
+    let mut out = Vec::with_capacity(12);
+    write_constructed(&mut out, 0x30, |out| {
+        if is_ca {
+            write_tlv(out, TAG_BOOLEAN, &[0xff]);
+        }
+        if let Some(n) = path_len {
+            write_integer_unsigned(out, &n.to_be_bytes());
+        }
+    });
+    out
 }
 
 pub(crate) fn encode_key_usage(bits: u16) -> Vec<u8> {

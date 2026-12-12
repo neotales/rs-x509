@@ -1,399 +1,356 @@
-//! Strict single-block PEM.
+//! Bounded PEM framing for single blocks and certificate bundles.
 //!
-//! `pem-rfc7468` accepts more framing than the established PEM framing. This
-//! codec matches that policy: one block, an exact label, whitespace only
-//! outside the block, a decoded payload from 1 byte through 1 MiB, and DER
-//! that is exactly one distinguished-encoding value.
+//! Labels match exactly. LF and CRLF are accepted, and only ASCII whitespace
+//! may surround blocks or separate base64 characters. Only the DER decode
+//! variants check the binary payload's structure.
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use zeroize::Zeroizing;
 
-/// Largest DER payload this codec accepts.
+/// Largest decoded payload accepted per block.
 pub const MAXIMUM_DECODED_LENGTH: usize = 1024 * 1024;
-
-const MAX_DEPTH: usize = 64;
+/// Largest number of blocks in a bundle.
+pub const MAXIMUM_BUNDLE_BLOCKS: usize = 64;
+/// Largest total decoded payload across a bundle.
+pub const MAXIMUM_BUNDLE_DECODED_LENGTH: usize = 4 * 1024 * 1024;
 
 const MAX_ENCODED_LENGTH: usize = MAXIMUM_DECODED_LENGTH.div_ceil(3) * 4;
+const MAX_RAW_LENGTH: usize = 2 * MAX_ENCODED_LENGTH;
+const MAX_RAW_BUNDLE_LENGTH: usize =
+    2 * (MAXIMUM_BUNDLE_DECODED_LENGTH.div_ceil(3) * 4 + MAXIMUM_BUNDLE_BLOCKS * 4);
+const BEGIN: &str = "-----BEGIN ";
+const END: &str = "-----END ";
+const BOUNDARY: &str = "-----";
 
 /// PEM encode or decode failure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum PemError {
-    /// The label is empty or contains a line break.
+    /// The requested label does not follow RFC 7468 label syntax.
     Label,
-    /// The input is not one PEM block with the expected label.
+    /// A block's label does not match the requested label.
+    LabelMismatch,
+    /// A boundary is malformed or there is unexpected text or an extra block.
     Framing,
     /// The base64 payload is invalid.
     Base64,
-    /// The decoded length is outside 1 byte through [`MAXIMUM_DECODED_LENGTH`].
+    /// A block has no payload or exceeds a decoded or raw input limit.
     Length,
-    /// The bytes are not one DER value.
+    /// The bundle is empty or exceeds its block count or size limit.
+    BundleLimit,
+    /// The bytes are not one structurally valid DER value.
     Der,
 }
 
 impl std::fmt::Display for PemError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let message = match self {
-            Self::Label => "PEM label must be a non-empty single line",
-            Self::Framing => "PEM input must contain exactly one block",
+        formatter.write_str(match self {
+            Self::Label => "requested PEM label does not follow RFC 7468 syntax",
+            Self::LabelMismatch => "PEM boundary label does not match the requested label",
+            Self::Framing => "invalid PEM boundaries or unexpected data outside a block",
             Self::Base64 => "PEM payload is not valid base64",
-            Self::Length => "PEM decoded data must be between 1 byte and 1 MiB",
-            Self::Der => "DER input must contain exactly one valid DER value",
-        };
-        formatter.write_str(message)
+            Self::Length => "PEM payload must decode to 1 byte through 1 MiB and fit the raw size limit",
+            Self::BundleLimit => "PEM bundle must contain 1 to 64 blocks and fit the 4 MiB decoded and raw size limits",
+            Self::Der => "payload must contain exactly one structurally valid DER value",
+        })
     }
 }
 
 impl std::error::Error for PemError {}
 
-/// Encodes one DER payload with `label`.
+/// Encodes one binary payload with `label`. Does not validate DER.
+///
+/// Use [`encode_zeroizing`] for private material.
 ///
 /// # Errors
-///
-/// Returns [`PemError::Label`] or [`PemError::Length`] when the inputs are outside the codec policy.
+/// Returns [`PemError`] for an invalid label, payload length, or raw size.
 pub fn encode(label: &str, der: &[u8]) -> Result<String, PemError> {
-    validate_label(label)?;
-    validate_length(der.len())?;
-    let body = Zeroizing::new(STANDARD.encode(der));
-    let mut pem = Zeroizing::new(String::with_capacity(body.len() + label.len() * 2 + 64));
-    pem.push_str("-----BEGIN ");
-    pem.push_str(label);
-    pem.push_str("-----\n");
-    for chunk in body.as_bytes().chunks(64) {
-        let Ok(line) = std::str::from_utf8(chunk) else {
-            return Err(PemError::Base64);
-        };
-        pem.push_str(line);
-        pem.push('\n');
-    }
-    pem.push_str("-----END ");
-    pem.push_str(label);
-    pem.push_str("-----\n");
-    Ok(std::mem::take(&mut *pem))
+    encode_zeroizing(label, der).map(|mut pem| std::mem::take(&mut *pem))
 }
 
-/// Decodes exactly one PEM block with `expected_label`.
+/// Encodes one binary payload into a string that is wiped on drop.
 ///
 /// # Errors
+/// Returns [`PemError`] for an invalid label, payload length, or raw size.
+pub fn encode_zeroizing(label: &str, der: &[u8]) -> Result<Zeroizing<String>, PemError> {
+    validate_label(label)?;
+    let size = block_size(label, der.len())?;
+    let mut out = Zeroizing::new(String::with_capacity(size));
+    append_block(&mut out, label, der)?;
+    Ok(out)
+}
+
+/// Encodes a nonempty bundle of payloads with the same label. Does not validate DER.
 ///
-/// Returns [`PemError`] when the framing, label, base64, or length check fails.
+/// # Errors
+/// Returns [`PemError`] for an invalid label or if a block or the bundle exceeds its limits.
+pub fn encode_bundle<'a>(
+    label: &str,
+    ders: impl IntoIterator<Item = &'a [u8]>,
+) -> Result<String, PemError> {
+    validate_label(label)?;
+    let mut blocks = [&[][..]; MAXIMUM_BUNDLE_BLOCKS];
+    let (mut count, mut size, mut total) = (0, 0, 0);
+    for der in ders {
+        *blocks.get_mut(count).ok_or(PemError::BundleLimit)? = der;
+        size += block_size(label, der.len())?;
+        total += der.len();
+        if size > MAX_RAW_BUNDLE_LENGTH || total > MAXIMUM_BUNDLE_DECODED_LENGTH {
+            return Err(PemError::BundleLimit);
+        }
+        count += 1;
+    }
+    if count == 0 {
+        return Err(PemError::BundleLimit);
+    }
+    let mut out = Zeroizing::new(String::with_capacity(size));
+    for der in &blocks[..count] {
+        append_block(&mut out, label, der)?;
+    }
+    Ok(std::mem::take(&mut *out))
+}
+
+fn block_size(label: &str, decoded: usize) -> Result<usize, PemError> {
+    validate_length(decoded)?;
+    let base64 = decoded.div_ceil(3) * 4;
+    let overhead = BEGIN.len() + END.len() + 2 * (BOUNDARY.len() + 1);
+    let size = label
+        .len()
+        .checked_mul(2)
+        .and_then(|labels| labels.checked_add(overhead + base64 + base64.div_ceil(64)))
+        .filter(|&size| size <= MAX_RAW_LENGTH)
+        .ok_or(PemError::Length)?;
+    Ok(size)
+}
+
+fn append_block(out: &mut String, label: &str, der: &[u8]) -> Result<(), PemError> {
+    out.push_str(BEGIN);
+    out.push_str(label);
+    out.push_str(BOUNDARY);
+    out.push('\n');
+    let mut line = Zeroizing::new([0; 64]);
+    for chunk in der.chunks(48) {
+        let written = STANDARD
+            .encode_slice(chunk, &mut line[..])
+            .map_err(|_| PemError::Base64)?;
+        out.push_str(str::from_utf8(&line[..written]).map_err(|_| PemError::Base64)?);
+        out.push('\n');
+    }
+    out.push_str(END);
+    out.push_str(label);
+    out.push_str(BOUNDARY);
+    out.push('\n');
+    Ok(())
+}
+
+/// Decodes exactly one PEM block with `expected_label`. Does not validate DER.
+///
+/// # Errors
+/// Returns [`PemError`] when the framing, label, base64, or size check fails.
 pub fn decode(pem: &str, expected_label: &str) -> Result<Vec<u8>, PemError> {
-    validate_label(expected_label)?;
-    let begin = format!("-----BEGIN {expected_label}-----");
-    let end = format!("-----END {expected_label}-----");
-    let start = pem.find(&begin).ok_or(PemError::Framing)?;
-    if !pem[..start].chars().all(char::is_whitespace) {
-        return Err(PemError::Framing);
-    }
-    let header_end = start + begin.len();
-    let body_start = skip_line_break(pem, header_end)?;
-    let end_at = pem[body_start..]
-        .find(&end)
-        .map(|offset| body_start + offset)
-        .ok_or(PemError::Framing)?;
-    if end_at < body_start || !line_starts_footer(&pem[body_start..end_at]) {
-        return Err(PemError::Framing);
-    }
-    let after_end = end_at + end.len();
-    if !pem[after_end..].chars().all(char::is_whitespace) {
-        return Err(PemError::Framing);
-    }
-    let body: Zeroizing<String> = Zeroizing::new(
-        pem[body_start..end_at]
-            .chars()
-            .filter(|character| !character.is_whitespace())
-            .collect(),
-    );
-    if body.len() > MAX_ENCODED_LENGTH {
+    decode_zeroizing(pem, expected_label).map(|mut der| std::mem::take(&mut *der))
+}
+
+pub(crate) fn decode_zeroizing(pem: &str, label: &str) -> Result<Zeroizing<Vec<u8>>, PemError> {
+    if pem.len() > MAX_RAW_LENGTH {
         return Err(PemError::Length);
     }
-    let decoded = STANDARD
-        .decode(body.as_str())
-        .map_err(|_| PemError::Base64)?;
-    validate_length(decoded.len())?;
-    Ok(decoded)
+    validate_label(label)?;
+    let (block, rest) = scan_block(trim_start(pem), label)?;
+    if !trim_start(rest).is_empty() {
+        return Err(PemError::Framing);
+    }
+    block.decode()
 }
 
-/// Decodes one PEM block and requires the payload to be one DER value.
+/// Decodes one PEM block and requires its payload to be one structural DER value.
 ///
 /// # Errors
-///
-/// Returns [`PemError`] from [`decode`], or [`PemError::Der`] when the payload is not one DER value.
+/// Returns [`PemError`] from [`decode`], or [`PemError::Der`] for malformed DER.
 pub fn decode_der(pem: &str, expected_label: &str) -> Result<Vec<u8>, PemError> {
-    let mut der = Zeroizing::new(decode(pem, expected_label)?);
+    let mut der = decode_zeroizing(pem, expected_label)?;
     validate_der(&der)?;
     Ok(std::mem::take(&mut *der))
 }
 
-/// Checks that `der` is one bounded distinguished-encoding value.
+/// Decodes a nonempty bundle of consecutively framed blocks with the same label.
 ///
 /// # Errors
+/// Returns [`PemError`] for invalid blocks or if the bundle exceeds its limits.
+pub fn decode_bundle(pem: &str, expected_label: &str) -> Result<Vec<Vec<u8>>, PemError> {
+    decode_blocks(pem, expected_label, |_| Ok(()))
+}
+
+/// Decodes a bundle and requires each payload to be one structural DER value.
 ///
+/// # Errors
+/// Returns [`PemError`] from [`decode_bundle`], or [`PemError::Der`] for malformed DER.
+pub fn decode_der_bundle(pem: &str, expected_label: &str) -> Result<Vec<Vec<u8>>, PemError> {
+    decode_blocks(pem, expected_label, validate_der)
+}
+
+fn decode_blocks(
+    pem: &str,
+    label: &str,
+    validate: impl Fn(&[u8]) -> Result<(), PemError>,
+) -> Result<Vec<Vec<u8>>, PemError> {
+    if pem.len() > MAX_RAW_BUNDLE_LENGTH {
+        return Err(PemError::BundleLimit);
+    }
+    validate_label(label)?;
+    let mut blocks = [None; MAXIMUM_BUNDLE_BLOCKS];
+    let (mut count, mut total) = (0, 0);
+    let mut rest = trim_start(pem);
+    while !rest.is_empty() {
+        let slot = blocks.get_mut(count).ok_or(PemError::BundleLimit)?;
+        let (block, trailing) = scan_block(rest, label)?;
+        total += block.decoded_len;
+        if total > MAXIMUM_BUNDLE_DECODED_LENGTH {
+            return Err(PemError::BundleLimit);
+        }
+        *slot = Some(block);
+        count += 1;
+        rest = trim_start(trailing);
+    }
+    if count == 0 {
+        return Err(PemError::BundleLimit);
+    }
+    let mut out = Zeroizing::new(Vec::with_capacity(count));
+    for block in blocks.into_iter().flatten() {
+        let mut der = block.decode()?;
+        validate(&der)?;
+        out.push(std::mem::take(&mut *der));
+    }
+    Ok(std::mem::take(&mut *out))
+}
+
+/// Checks that `der` is one bounded, structurally valid DER value.
+///
+/// This does not validate an ASN.1 schema, certificate signature, or trust.
+///
+/// # Errors
 /// Returns [`PemError::Length`] or [`PemError::Der`].
 pub fn validate_der(der: &[u8]) -> Result<(), PemError> {
     validate_length(der.len())?;
-    let consumed = parse_value(der, 0).map_err(|()| PemError::Der)?;
-    if consumed != der.len() {
-        return Err(PemError::Der);
-    }
-    Ok(())
+    crate::der::validate_der(der).map_err(|_| PemError::Der)
 }
 
 fn validate_label(label: &str) -> Result<(), PemError> {
-    if label.is_empty() || label.contains(['\r', '\n']) {
+    let mut needs_character = true;
+    for byte in label.bytes() {
+        match byte {
+            b' ' | b'-' if !needs_character => needs_character = true,
+            b'!'..=b'~' if byte != b'-' => needs_character = false,
+            _ => return Err(PemError::Label),
+        }
+    }
+    if needs_character {
         Err(PemError::Label)
     } else {
         Ok(())
     }
 }
 
-fn validate_length(length: usize) -> Result<(), PemError> {
-    if (1..=MAXIMUM_DECODED_LENGTH).contains(&length) {
+fn validate_length(len: usize) -> Result<(), PemError> {
+    if (1..=MAXIMUM_DECODED_LENGTH).contains(&len) {
         Ok(())
     } else {
         Err(PemError::Length)
     }
 }
 
-fn skip_line_break(pem: &str, index: usize) -> Result<usize, PemError> {
-    let rest = pem.get(index..).ok_or(PemError::Framing)?;
-    if let Some(stripped) = rest.strip_prefix("\r\n") {
-        Ok(pem.len() - stripped.len())
-    } else if let Some(stripped) = rest.strip_prefix('\n') {
-        Ok(pem.len() - stripped.len())
-    } else {
-        Err(PemError::Framing)
-    }
+fn whitespace(ch: char) -> bool {
+    matches!(ch, '\t'..='\r' | ' ')
 }
 
-fn line_starts_footer(body: &str) -> bool {
-    body.ends_with('\n')
+fn trim_start(input: &str) -> &str {
+    input.trim_start_matches(whitespace)
 }
 
-fn parse_value(input: &[u8], depth: usize) -> Result<usize, ()> {
-    if depth > MAX_DEPTH || input.is_empty() {
-        return Err(());
-    }
-    let (tag_len, class, constructed, number) = parse_tag(input)?;
-    let (length_len, length) = parse_length(&input[tag_len..])?;
-    let header = tag_len.checked_add(length_len).ok_or(())?;
-    let total = header.checked_add(length).ok_or(())?;
-    if total > input.len() {
-        return Err(());
-    }
-    let content = &input[header..total];
-    if constructed {
-        if class == 0 && primitive_only(number) {
-            return Err(());
-        }
-        parse_constructed(content, depth, class, number)?;
-    } else {
-        if class == 0 && constructed_only(number) {
-            return Err(());
-        }
-        validate_primitive(class, number, content)?;
-    }
-    Ok(total)
+fn trim_end(input: &str) -> &str {
+    input.trim_end_matches(whitespace)
 }
 
-fn parse_constructed(content: &[u8], depth: usize, class: u8, number: u32) -> Result<(), ()> {
-    let mut offset = 0;
-    let mut children = Vec::new();
-    while offset < content.len() {
-        let child_len = parse_value(&content[offset..], depth + 1)?;
-        children.push(&content[offset..offset + child_len]);
-        offset += child_len;
-    }
-    if class == 0 && number == 17 {
-        for pair in children.windows(2) {
-            if pair[0] > pair[1] {
-                return Err(());
-            }
-        }
+fn check_boundary(line: &str, prefix: &str, label: &str) -> Result<(), PemError> {
+    let actual = line
+        .strip_prefix(prefix)
+        .and_then(|tail| tail.strip_suffix(BOUNDARY))
+        .ok_or(PemError::Framing)?;
+    if actual != label {
+        validate_label(actual).map_err(|_| PemError::Framing)?;
+        return Err(PemError::LabelMismatch);
     }
     Ok(())
 }
 
-fn parse_tag(input: &[u8]) -> Result<(usize, u8, bool, u32), ()> {
-    let first = *input.first().ok_or(())?;
-    let class = first >> 6;
-    let constructed = first & 0x20 != 0;
-    if first & 0x1f != 0x1f {
-        return Ok((1, class, constructed, u32::from(first & 0x1f)));
-    }
-    let mut number: u32 = 0;
-    let mut index = 1;
-    let mut saw = false;
-    while index < input.len() {
-        let byte = input[index];
-        index += 1;
-        saw = true;
-        if number > (u32::MAX >> 7) {
-            return Err(());
+#[derive(Clone, Copy, Debug)]
+struct Block<'a> {
+    body: &'a str,
+    encoded_len: usize,
+    decoded_len: usize,
+}
+
+fn scan_block<'a>(input: &'a str, label: &str) -> Result<(Block<'a>, &'a str), PemError> {
+    let (header, body) = input.split_once('\n').ok_or(PemError::Framing)?;
+    check_boundary(header.strip_suffix('\r').unwrap_or(header), BEGIN, label)?;
+    let mut consumed = header.len() + 1;
+    let mut encoded_len = 0_usize;
+    let mut padding = 0;
+    for line in body.split_inclusive('\n') {
+        consumed += line.len();
+        if consumed > MAX_RAW_LENGTH {
+            return Err(PemError::Length);
         }
-        number = (number << 7) | u32::from(byte & 0x7f);
-        if byte & 0x80 == 0 {
-            if number < 31 {
-                return Err(());
+        if line.starts_with("-----") {
+            check_boundary(trim_end(line), END, label)?;
+            if !encoded_len.is_multiple_of(4) || padding > 2 {
+                return Err(PemError::Base64);
             }
-            return Ok((index, class, constructed, number));
+            let decoded_len = encoded_len / 4 * 3 - padding;
+            validate_length(decoded_len)?;
+            let raw = &body[..consumed - header.len() - 1 - line.len()];
+            let block = Block {
+                body: trim_end(trim_start(raw)),
+                encoded_len,
+                decoded_len,
+            };
+            return Ok((block, &input[consumed..]));
         }
-    }
-    let _ = saw;
-    Err(())
-}
-
-fn parse_length(input: &[u8]) -> Result<(usize, usize), ()> {
-    let first = *input.first().ok_or(())?;
-    if first < 0x80 {
-        return Ok((1, usize::from(first)));
-    }
-    if first == 0x80 {
-        return Err(());
-    }
-    let nbytes = usize::from(first & 0x7f);
-    if nbytes == 0 || nbytes > 4 || input.len() < 1 + nbytes {
-        return Err(());
-    }
-    if input[1] == 0 {
-        return Err(());
-    }
-    let mut length = 0usize;
-    for byte in &input[1..=nbytes] {
-        length = length
-            .checked_shl(8)
-            .ok_or(())?
-            .checked_add(usize::from(*byte))
-            .ok_or(())?;
-    }
-    if length < 128 {
-        return Err(());
-    }
-    Ok((1 + nbytes, length))
-}
-
-fn primitive_only(number: u32) -> bool {
-    matches!(
-        number,
-        1 | 2
-            | 3
-            | 4
-            | 5
-            | 6
-            | 7
-            | 9
-            | 10
-            | 12
-            | 13
-            | 18
-            | 19
-            | 20
-            | 21
-            | 22
-            | 23
-            | 24
-            | 25
-            | 26
-            | 27
-            | 28
-            | 30
-    )
-}
-
-fn constructed_only(number: u32) -> bool {
-    matches!(number, 8 | 11 | 16 | 17)
-}
-
-fn validate_primitive(class: u8, number: u32, content: &[u8]) -> Result<(), ()> {
-    if class != 0 {
-        return Ok(());
-    }
-    match number {
-        1 => {
-            if content == [0x00] || content == [0xff] {
-                Ok(())
-            } else {
-                Err(())
+        for byte in line.bytes().filter(|&byte| !whitespace(char::from(byte))) {
+            match byte {
+                b'=' => padding += 1,
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'+' | b'/' if padding == 0 => {}
+                _ => return Err(PemError::Base64),
+            }
+            encoded_len += 1;
+            if encoded_len > MAX_ENCODED_LENGTH {
+                return Err(PemError::Length);
             }
         }
-        2 | 10 => validate_integer(content),
-        3 => validate_bit_string(content),
-        5 => {
-            if content.is_empty() {
-                Ok(())
-            } else {
-                Err(())
-            }
-        }
-        6 | 13 => validate_oid(content),
-        _ => Ok(()),
     }
+    Err(PemError::Framing)
 }
 
-fn validate_integer(content: &[u8]) -> Result<(), ()> {
-    let [first, second, ..] = content else {
-        return if content.is_empty() { Err(()) } else { Ok(()) };
-    };
-    let redundant_positive = *first == 0x00 && second & 0x80 == 0;
-    let redundant_negative = *first == 0xff && second & 0x80 != 0;
-    if redundant_positive || redundant_negative {
-        Err(())
-    } else {
-        Ok(())
-    }
-}
-
-fn validate_bit_string(content: &[u8]) -> Result<(), ()> {
-    let Some((unused, payload)) = content.split_first() else {
-        return Err(());
-    };
-    if *unused > 7 || (payload.is_empty() && *unused != 0) {
-        return Err(());
-    }
-    if *unused > 0 {
-        let mask = (1_u8 << unused) - 1;
-        if payload.last().ok_or(())? & mask != 0 {
-            return Err(());
-        }
-    }
-    Ok(())
-}
-
-fn validate_oid(content: &[u8]) -> Result<(), ()> {
-    if content.is_empty() || content.last().ok_or(())? & 0x80 != 0 {
-        return Err(());
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{PemError, decode, decode_der, encode, validate_der};
-
-    #[test]
-    fn round_trips_one_block() {
-        let der = [0x30, 0x03, 0x02, 0x01, 0x01];
-        let pem = encode("TEST DATA", &der).expect("encode");
-        assert_eq!(
-            pem,
-            "-----BEGIN TEST DATA-----\nMAMCAQE=\n-----END TEST DATA-----\n"
-        );
-        assert_eq!(decode_der(&pem, "TEST DATA").expect("decode"), der);
-    }
-
-    #[test]
-    fn rejects_extra_text_wrong_label_and_bad_der() {
-        let pem = encode("TEST DATA", &[1, 2, 3]).expect("encode");
-        assert_eq!(decode(&pem, "OTHER DATA"), Err(PemError::Framing));
-        assert_eq!(
-            decode(&format!("{pem}text"), "TEST DATA"),
-            Err(PemError::Framing)
-        );
-        assert_eq!(
-            decode(&format!("{pem}{pem}"), "TEST DATA"),
-            Err(PemError::Framing)
-        );
-        assert_eq!(decode_der(&pem, "TEST DATA"), Err(PemError::Der));
-        assert_eq!(validate_der(&[0x30, 0x03, 0x02, 0x01]), Err(PemError::Der));
+impl Block<'_> {
+    fn decode(self) -> Result<Zeroizing<Vec<u8>>, PemError> {
+        let mut scratch = Zeroizing::new(Vec::new());
+        let encoded = if self.body.len() == self.encoded_len {
+            self.body.as_bytes()
+        } else {
+            scratch.reserve_exact(self.encoded_len);
+            scratch.extend(
+                self.body
+                    .bytes()
+                    .filter(|&byte| !whitespace(char::from(byte))),
+            );
+            &scratch
+        };
+        let mut decoded = Zeroizing::new(vec![0; self.decoded_len]);
+        let written = STANDARD
+            .decode_slice(encoded, &mut decoded)
+            .map_err(|_| PemError::Base64)?;
+        debug_assert_eq!(written, self.decoded_len);
+        Ok(decoded)
     }
 }

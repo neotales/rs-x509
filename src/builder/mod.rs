@@ -10,6 +10,11 @@ use time::{Duration, OffsetDateTime};
 use x509_parser::extensions::{ParsedExtension, X509Extension};
 use zeroize::Zeroizing;
 
+use crate::der::{
+    AIA_OID, AKI_OID, BASIC_CONSTRAINTS_OID, CERTIFICATE_POLICIES_OID, EKU_OID,
+    EXTENSION_REQUEST_OID, KEY_USAGE_OID, Oid, SAN_OID, SKI_OID, checked_utc, write_bit_string,
+    write_constructed, write_integer_unsigned, write_oid, write_sequence, write_tlv,
+};
 use crate::pem;
 
 mod der;
@@ -25,16 +30,6 @@ const OID_ORG: &str = "2.5.4.10";
 const OID_OU: &str = "2.5.4.11";
 const OID_SERIAL_NUMBER: &str = "2.5.4.5";
 const OID_DC: &str = "0.9.2342.19200300.100.1.25";
-
-const OID_BASIC_CONSTRAINTS: &str = "2.5.29.19";
-const OID_KEY_USAGE: &str = "2.5.29.15";
-const OID_EXT_KEY_USAGE: &str = "2.5.29.37";
-const OID_SAN: &str = "2.5.29.17";
-const OID_AIA: &str = "1.3.6.1.5.5.7.1.1";
-const OID_CERT_POLICIES: &str = "2.5.29.32";
-const OID_SKI: &str = "2.5.29.14";
-const OID_AKI: &str = "2.5.29.35";
-const OID_EXTENSION_REQUEST: &str = "1.2.840.113549.1.9.14";
 
 const OID_EKU_SERVER_AUTH: &str = "1.3.6.1.5.5.7.3.1";
 const OID_EKU_CLIENT_AUTH: &str = "1.3.6.1.5.5.7.3.2";
@@ -185,7 +180,7 @@ impl DistinguishedName {
                 "SERIALNUMBER" => dn = dn.serial_number(val),
                 "DC" => dn = dn.domain_component(val),
                 _ => {
-                    let _ = der::encode_oid_value(key)?;
+                    Oid::parse(key).map_err(|_| BuilderError::InvalidOid)?;
                     dn = dn.attribute(key, val);
                 }
             }
@@ -707,7 +702,6 @@ struct BasicConstraintsConfig {
 
 #[derive(Clone, Debug)]
 struct ExtraExtension {
-    oid: String,
     critical: bool,
     value: Vec<u8>,
 }
@@ -728,7 +722,8 @@ pub struct CertificateBuilder {
     ocsp_urls: Vec<String>,
     ca_issuer_urls: Vec<String>,
     certificate_policies: Vec<String>,
-    extra_extensions: Vec<ExtraExtension>,
+    extra_extensions: BTreeMap<Oid, ExtraExtension>,
+    invalid_extra_oid: bool,
     signing_hash: Option<SigningHash>,
     rsa_padding: RsaPadding,
     key: Option<KeyConfig>,
@@ -876,6 +871,9 @@ impl CertificateBuilder {
     }
 
     /// Adds or replaces an extra X.509 extension by OID with explicit critical flag and DER value.
+    ///
+    /// Build rejects reserved extension OIDs, noncanonical dotted-decimal OIDs, and values
+    /// that are not exactly one structural DER value.
     #[must_use]
     pub fn extra_extension(
         mut self,
@@ -883,16 +881,16 @@ impl CertificateBuilder {
         critical: bool,
         value: impl Into<Vec<u8>>,
     ) -> Self {
-        let oid = oid.into();
-        let ext = ExtraExtension {
-            oid: oid.clone(),
-            critical,
-            value: value.into(),
-        };
-        if let Some(existing) = self.extra_extensions.iter_mut().find(|e| e.oid == oid) {
-            *existing = ext;
+        if let Ok(oid) = Oid::parse(&oid.into()) {
+            self.extra_extensions.insert(
+                oid,
+                ExtraExtension {
+                    critical,
+                    value: value.into(),
+                },
+            );
         } else {
-            self.extra_extensions.push(ext);
+            self.invalid_extra_oid = true;
         }
         self
     }
@@ -1038,15 +1036,15 @@ impl CertificateBuilder {
             resolve_validity(self.not_before, self.not_after, parsed_issuer.as_ref())?;
 
         let (signer_key, issuer_dn_der, issuer_ski) = match parsed_issuer {
-            Some(ref info) => (&info.key, info.subject_der.clone(), Some(info.ski)),
-            None => (&subject_key, subject_dn_der.clone(), None),
+            Some(ref info) => (&info.key, info.subject_der.as_slice(), Some(info.ski)),
+            None => (&subject_key, subject_dn_der.as_slice(), None),
         };
 
         let sig_alg_der =
             signer_key.signature_algorithm_der(self.signing_hash, self.rsa_padding)?;
         let ski = subject_key.subject_key_identifier()?;
 
-        let mut ext_cfg = ExtensionInput {
+        let ext_cfg = ExtensionInput {
             basic_constraints: self.basic_constraints,
             key_usage: self.key_usage,
             extended_key_usage: self.extended_key_usage,
@@ -1055,30 +1053,28 @@ impl CertificateBuilder {
             ca_issuer_urls: self.ca_issuer_urls,
             certificate_policies: self.certificate_policies,
             extra_extensions: self.extra_extensions,
+            invalid_extra_oid: self.invalid_extra_oid,
         };
-        let extensions_der = encode_all_extensions(&mut ext_cfg, Some(ski), issuer_ski)?;
+        let extensions_der = encode_all_extensions(&ext_cfg, Some(ski), issuer_ski)?;
 
-        let mut validity_inner = der::encode_time(not_before)?;
-        validity_inner.extend_from_slice(&der::encode_time(not_after)?);
-        let validity_der = der::sequence(&validity_inner);
-
-        let mut tbs_inner = Vec::new();
-        // version [0] EXPLICIT INTEGER v3 (2)
-        tbs_inner.extend_from_slice(&der::explicit_tag(0, &der::positive_integer(&[2])));
-        tbs_inner.extend_from_slice(&serial_der);
-        tbs_inner.extend_from_slice(&sig_alg_der);
-        tbs_inner.extend_from_slice(&issuer_dn_der);
-        tbs_inner.extend_from_slice(&validity_der);
-        tbs_inner.extend_from_slice(&subject_dn_der);
-        tbs_inner.extend_from_slice(subject_key.spki_der());
-        tbs_inner.extend_from_slice(&der::explicit_tag(3, &der::sequence(&extensions_der)));
-        let tbs_der = der::sequence(&tbs_inner);
+        let mut validity_inner = Vec::with_capacity(34);
+        der::encode_time(&mut validity_inner, not_before)?;
+        der::encode_time(&mut validity_inner, not_after)?;
+        let mut tbs_der = Vec::new();
+        write_sequence(&mut tbs_der, |out| {
+            // version [0] EXPLICIT INTEGER v3 (2)
+            write_constructed(out, 0xa0, |out| write_integer_unsigned(out, &[2]));
+            out.extend_from_slice(&serial_der);
+            out.extend_from_slice(&sig_alg_der);
+            out.extend_from_slice(issuer_dn_der);
+            write_tlv(out, 0x30, &validity_inner);
+            out.extend_from_slice(&subject_dn_der);
+            out.extend_from_slice(subject_key.spki_der());
+            write_constructed(out, 0xa3, |out| write_tlv(out, 0x30, &extensions_der));
+        });
 
         let signature = signer_key.sign(&tbs_der, self.signing_hash, self.rsa_padding)?;
-        let mut cert_inner = tbs_der;
-        cert_inner.extend_from_slice(&sig_alg_der);
-        cert_inner.extend_from_slice(&der::bit_string(&signature, 0));
-        let cert_der = der::sequence(&cert_inner);
+        let cert_der = encode_signed_sequence(&tbs_der, &sig_alg_der, &signature);
         let cert_pem = pem::encode("CERTIFICATE", &cert_der).map_err(|_| BuilderError::Encoding)?;
 
         let pkcs8_der = subject_key.pkcs8_der();
@@ -1111,7 +1107,7 @@ impl CertificateBuilder {
             self.pending_path_len,
         )?;
 
-        let mut ext_cfg = ExtensionInput {
+        let ext_cfg = ExtensionInput {
             basic_constraints: self.basic_constraints,
             key_usage: self.key_usage,
             extended_key_usage: self.extended_key_usage,
@@ -1120,31 +1116,30 @@ impl CertificateBuilder {
             ca_issuer_urls: self.ca_issuer_urls,
             certificate_policies: self.certificate_policies,
             extra_extensions: self.extra_extensions,
+            invalid_extra_oid: self.invalid_extra_oid,
         };
-        let extensions_der = encode_all_extensions(&mut ext_cfg, None, None)?;
+        let extensions_der = encode_all_extensions(&ext_cfg, None, None)?;
 
-        let attributes_der = if extensions_der.is_empty() {
-            der::explicit_tag(0, &[])
-        } else {
-            let mut attr_inner = der::oid(OID_EXTENSION_REQUEST)?;
-            attr_inner.extend_from_slice(&der::set(&der::sequence(&extensions_der)));
-            der::explicit_tag(0, &der::sequence(&attr_inner))
-        };
-
-        let mut cri_inner = der::positive_integer(&[0]);
-        cri_inner.extend_from_slice(&subject_dn_der);
-        cri_inner.extend_from_slice(subject_key.spki_der());
-        cri_inner.extend_from_slice(&attributes_der);
-        let cri_der = der::sequence(&cri_inner);
+        let mut cri_der = Vec::new();
+        write_sequence(&mut cri_der, |out| {
+            write_integer_unsigned(out, &[0]);
+            out.extend_from_slice(&subject_dn_der);
+            out.extend_from_slice(subject_key.spki_der());
+            write_constructed(out, 0xa0, |out| {
+                if !extensions_der.is_empty() {
+                    write_sequence(out, |out| {
+                        write_oid(out, EXTENSION_REQUEST_OID);
+                        write_constructed(out, 0x31, |out| write_tlv(out, 0x30, &extensions_der));
+                    });
+                }
+            });
+        });
 
         let sig_alg_der =
             subject_key.signature_algorithm_der(self.signing_hash, self.rsa_padding)?;
         let signature = subject_key.sign(&cri_der, self.signing_hash, self.rsa_padding)?;
 
-        let mut csr_inner = cri_der;
-        csr_inner.extend_from_slice(&sig_alg_der);
-        csr_inner.extend_from_slice(&der::bit_string(&signature, 0));
-        let csr_der = der::sequence(&csr_inner);
+        let csr_der = encode_signed_sequence(&cri_der, &sig_alg_der, &signature);
         let csr_pem =
             pem::encode("CERTIFICATE REQUEST", &csr_der).map_err(|_| BuilderError::Encoding)?;
 
@@ -1153,6 +1148,18 @@ impl CertificateBuilder {
             pem: csr_pem,
         })
     }
+}
+
+fn encode_signed_sequence(message: &[u8], algorithm: &[u8], signature: &[u8]) -> Vec<u8> {
+    // Largest combined tag and length overhead for the sequence and signature.
+    let overhead = 2 * (2 + size_of::<usize>()) + 1;
+    let mut out = Vec::with_capacity(message.len() + algorithm.len() + signature.len() + overhead);
+    write_sequence(&mut out, |out| {
+        out.extend_from_slice(message);
+        out.extend_from_slice(algorithm);
+        write_bit_string(out, signature);
+    });
+    out
 }
 
 fn extract_key(key: Option<KeyConfig>) -> Result<SubjectKey, BuilderError> {
@@ -1204,6 +1211,7 @@ fn parse_and_validate_issuer(
     subject_is_ca: bool,
     subject_path_len: Option<u32>,
 ) -> Result<ParsedIssuerInfo, BuilderError> {
+    pem::validate_der(&pending.cert_der).map_err(|_| BuilderError::InvalidIssuerCertificate)?;
     let (_, cert) = x509_parser::parse_x509_certificate(&pending.cert_der)
         .map_err(|_| BuilderError::InvalidIssuerCertificate)?;
     let issuer_key = SubjectKey::from_pkcs8_der(&pending.key_der)?;
@@ -1276,26 +1284,18 @@ fn resolve_validity(
     explicit_end: Option<OffsetDateTime>,
     issuer: Option<&ParsedIssuerInfo>,
 ) -> Result<(OffsetDateTime, OffsetDateTime), BuilderError> {
-    let now = OffsetDateTime::now_utc()
-        .replace_nanosecond(0)
+    let start = checked_utc(explicit_start.unwrap_or_else(OffsetDateTime::now_utc))
         .map_err(|_| BuilderError::Encoding)?;
-    let start = match explicit_start {
-        Some(t) => t
-            .to_offset(time::UtcOffset::UTC)
-            .replace_nanosecond(0)
-            .map_err(|_| BuilderError::Encoding)?,
-        None => now,
-    };
     let end = match explicit_end {
-        Some(t) => t
-            .to_offset(time::UtcOffset::UTC)
-            .replace_nanosecond(0)
-            .map_err(|_| BuilderError::Encoding)?,
+        Some(t) => t,
         None => match issuer {
             Some(info) => info.not_after,
-            None => start + Duration::days(365 * 5),
+            None => start
+                .checked_add(Duration::days(365 * 5))
+                .ok_or(BuilderError::Encoding)?,
         },
     };
+    let end = checked_utc(end).map_err(|_| BuilderError::Encoding)?;
     if let Some(info) = issuer
         && (start < info.not_before || end > info.not_after)
     {
@@ -1315,46 +1315,46 @@ struct ExtensionInput {
     ocsp_urls: Vec<String>,
     ca_issuer_urls: Vec<String>,
     certificate_policies: Vec<String>,
-    extra_extensions: Vec<ExtraExtension>,
+    extra_extensions: BTreeMap<Oid, ExtraExtension>,
+    invalid_extra_oid: bool,
 }
 
-fn is_reserved_extension_oid(oid: &str) -> bool {
-    matches!(
-        oid,
-        OID_BASIC_CONSTRAINTS
-            | OID_KEY_USAGE
-            | OID_EXT_KEY_USAGE
-            | OID_SAN
-            | OID_AIA
-            | OID_CERT_POLICIES
-            | OID_SKI
-            | OID_AKI
-    )
+fn is_reserved_extension_oid(oid: &Oid) -> bool {
+    [
+        BASIC_CONSTRAINTS_OID,
+        KEY_USAGE_OID,
+        EKU_OID,
+        SAN_OID,
+        AIA_OID,
+        CERTIFICATE_POLICIES_OID,
+        SKI_OID,
+        AKI_OID,
+    ]
+    .contains(&oid.as_bytes())
 }
 
 fn encode_all_extensions(
-    input: &mut ExtensionInput,
+    input: &ExtensionInput,
     ski: Option<[u8; 20]>,
     aki: Option<[u8; 20]>,
 ) -> Result<Vec<u8>, BuilderError> {
+    if input.invalid_extra_oid {
+        return Err(BuilderError::InvalidOid);
+    }
     let mut out = Vec::new();
 
     if let Some(ref bc) = input.basic_constraints {
         let val = der::encode_basic_constraints(bc.is_ca, bc.path_len);
-        out.extend_from_slice(&der::encode_extension(
-            OID_BASIC_CONSTRAINTS,
-            bc.critical,
-            &val,
-        )?);
+        der::write_extension(&mut out, BASIC_CONSTRAINTS_OID, bc.critical, &val);
     }
     if let Some((ku, critical)) = input.key_usage {
         let val = der::encode_key_usage(ku.0);
-        out.extend_from_slice(&der::encode_extension(OID_KEY_USAGE, critical, &val)?);
+        der::write_extension(&mut out, KEY_USAGE_OID, critical, &val);
     }
     if let Some((ref usages, critical)) = input.extended_key_usage {
         let oid_refs: Vec<&str> = usages.iter().map(ExtendedKeyUsage::as_oid).collect();
         let val = der::encode_eku(&oid_refs)?;
-        out.extend_from_slice(&der::encode_extension(OID_EXT_KEY_USAGE, critical, &val)?);
+        der::write_extension(&mut out, EKU_OID, critical, &val);
     }
     if !input.san.is_empty() {
         let wire: Vec<der::SanWire<'_>> = input
@@ -1370,13 +1370,13 @@ fn encode_all_extensions(
             .collect();
         let val = der::encode_san(&wire)?;
         let critical = input.subject_empty_hint();
-        out.extend_from_slice(&der::encode_extension(OID_SAN, critical, &val)?);
+        der::write_extension(&mut out, SAN_OID, critical, &val);
     }
     if !input.ocsp_urls.is_empty() || !input.ca_issuer_urls.is_empty() {
         let ocsp: Vec<&str> = input.ocsp_urls.iter().map(String::as_str).collect();
         let issuers: Vec<&str> = input.ca_issuer_urls.iter().map(String::as_str).collect();
         let val = der::encode_aia(&ocsp, &issuers)?;
-        out.extend_from_slice(&der::encode_extension(OID_AIA, false, &val)?);
+        der::write_extension(&mut out, AIA_OID, false, &val);
     }
     if !input.certificate_policies.is_empty() {
         let pols: Vec<&str> = input
@@ -1385,27 +1385,23 @@ fn encode_all_extensions(
             .map(String::as_str)
             .collect();
         let val = der::encode_policies(&pols)?;
-        out.extend_from_slice(&der::encode_extension(OID_CERT_POLICIES, false, &val)?);
+        der::write_extension(&mut out, CERTIFICATE_POLICIES_OID, false, &val);
     }
     if let Some(ski_bytes) = ski {
         let val = der::octet_string(&ski_bytes);
-        out.extend_from_slice(&der::encode_extension(OID_SKI, false, &val)?);
+        der::write_extension(&mut out, SKI_OID, false, &val);
     }
     if let Some(aki_bytes) = aki {
         let val = der::encode_aki(&aki_bytes);
-        out.extend_from_slice(&der::encode_extension(OID_AKI, false, &val)?);
+        der::write_extension(&mut out, AKI_OID, false, &val);
     }
 
-    let mut deduped = BTreeMap::new();
-    for ext in input.extra_extensions.drain(..) {
-        if is_reserved_extension_oid(&ext.oid) {
+    for (oid, ext) in &input.extra_extensions {
+        if is_reserved_extension_oid(oid) {
             return Err(BuilderError::ReservedExtensionOid);
         }
-        let _ = der::encode_oid_value(&ext.oid)?;
-        deduped.insert(ext.oid.clone(), ext);
-    }
-    for ext in deduped.into_values() {
-        out.extend_from_slice(&der::encode_extension(&ext.oid, ext.critical, &ext.value)?);
+        pem::validate_der(&ext.value).map_err(|_| BuilderError::Encoding)?;
+        der::write_extension(&mut out, oid.as_bytes(), ext.critical, &ext.value);
     }
     Ok(out)
 }

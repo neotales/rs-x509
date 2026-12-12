@@ -22,11 +22,11 @@ const EXPAND_ITERATIONS: usize = 64;
 /// Each output block is encrypted this many times.
 const ENCRYPT_ITERATIONS: usize = 64;
 
-/// Bytes appended to the salt for each output block.
-const BLOCK_COUNTER_SIZE: usize = 4;
+/// Default round budget for key derivation or untrusted imports.
+pub const DEFAULT_MAX_ROUNDS: u32 = 4_096;
 
-/// Largest accepted round count.
-const MAX_ROUNDS: u32 = 1 << 20;
+/// Hard ceiling for an explicitly configured round budget.
+pub const MAX_ROUNDS: u32 = 1_048_576;
 
 /// Largest accepted password length.
 const MAX_PASSWORD_BYTES: usize = 1 << 20;
@@ -42,13 +42,16 @@ const MAGIC: [u8; BLOCK_SIZE] = *b"OxychromaticBlowfishSwatDynamite";
 
 /// Invalid OpenSSH bcrypt key-derivation input.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum OpenSshBcryptError {
     /// The password was empty.
     EmptyPassword,
     /// The password exceeded 1,048,576 bytes.
     PasswordTooLong,
-    /// The round count was outside 1..=1,048,576.
+    /// The round count or configured budget was outside 1..=1,048,576.
     InvalidRounds,
+    /// The round count exceeds the configured budget.
+    RoundsExceedLimit,
     /// The salt was empty or exceeded 1,048,576 bytes.
     InvalidSalt,
     /// The requested output was empty or exceeded 1,024 bytes.
@@ -60,9 +63,16 @@ impl std::fmt::Display for OpenSshBcryptError {
         let message = match self {
             Self::EmptyPassword => "OpenSSH bcrypt KDF password must not be empty",
             Self::PasswordTooLong => "OpenSSH bcrypt KDF passwords must not exceed 1,048,576 bytes",
-            Self::InvalidRounds => "OpenSSH bcrypt KDF rounds must be between 1 and 1,048,576",
-            Self::InvalidSalt => "OpenSSH bcrypt KDF salt length is invalid",
-            Self::InvalidOutputLength => "OpenSSH bcrypt KDF output length is invalid",
+            Self::InvalidRounds => {
+                "OpenSSH bcrypt KDF rounds and round budget must be between 1 and 1,048,576"
+            }
+            Self::RoundsExceedLimit => {
+                "OpenSSH bcrypt KDF rounds exceed the configured work budget"
+            }
+            Self::InvalidSalt => "OpenSSH bcrypt KDF salt must be between 1 and 1,048,576 bytes",
+            Self::InvalidOutputLength => {
+                "OpenSSH bcrypt KDF output must be between 1 and 1,024 bytes"
+            }
         };
         formatter.write_str(message)
     }
@@ -70,7 +80,7 @@ impl std::fmt::Display for OpenSshBcryptError {
 
 impl std::error::Error for OpenSshBcryptError {}
 
-/// Derives a key with OpenSSH's `bcrypt_pbkdf` construction.
+/// Derives a zeroizing key with OpenSSH's `bcrypt_pbkdf` and [`DEFAULT_MAX_ROUNDS`].
 ///
 /// The password and salt are hashed with `SHA-512`, and their hashes drive the
 /// bcrypt key schedule. This is not compatible with the `$2a$` password-hash
@@ -90,20 +100,64 @@ impl std::error::Error for OpenSshBcryptError {}
 /// ```
 /// # Errors
 ///
-/// Returns [`OpenSshBcryptError::InvalidRounds`] when `rounds` is outside
-/// 1..=1,048,576, [`OpenSshBcryptError::EmptyPassword`] when `password` is
-/// empty, [`OpenSshBcryptError::PasswordTooLong`] when it exceeds 1,048,576
-/// bytes, [`OpenSshBcryptError::InvalidSalt`] when `salt` is empty or exceeds
-/// 1,048,576 bytes, and [`OpenSshBcryptError::InvalidOutputLength`] when
-/// `output_len` is outside 1..=1024.
+/// Returns [`OpenSshBcryptError`] for invalid inputs or rounds above the default budget.
 pub fn derive_key(
     password: &[u8],
     salt: &[u8],
     rounds: u32,
     output_len: usize,
-) -> Result<Vec<u8>, OpenSshBcryptError> {
-    if !(1..=MAX_ROUNDS).contains(&rounds) {
+) -> Result<Zeroizing<Vec<u8>>, OpenSshBcryptError> {
+    derive_key_with_max_rounds(password, salt, rounds, DEFAULT_MAX_ROUNDS, output_len)
+}
+
+/// Derives a zeroizing key using an explicit round budget, for example for a trusted offline import.
+///
+/// # Errors
+/// Returns [`OpenSshBcryptError`] for invalid inputs or rounds above `max_rounds`.
+pub fn derive_key_with_max_rounds(
+    passphrase: &[u8],
+    salt: &[u8],
+    rounds: u32,
+    max_rounds: u32,
+    output_len: usize,
+) -> Result<Zeroizing<Vec<u8>>, OpenSshBcryptError> {
+    validate_inputs(passphrase, salt, rounds, max_rounds, output_len)?;
+    let mut key = Zeroizing::new(vec![0; output_len]);
+    bcrypt_pbkdf(passphrase, salt, rounds, &mut key);
+    Ok(key)
+}
+
+/// Derives a key directly into the caller's buffer using an explicit round budget.
+///
+/// The caller is responsible for wiping `output` after use.
+///
+/// # Errors
+/// Returns [`OpenSshBcryptError`] for invalid inputs or rounds above `max_rounds`.
+/// On error, `output` is not modified.
+pub fn derive_key_into(
+    passphrase: &[u8],
+    salt: &[u8],
+    rounds: u32,
+    max_rounds: u32,
+    output: &mut [u8],
+) -> Result<(), OpenSshBcryptError> {
+    validate_inputs(passphrase, salt, rounds, max_rounds, output.len())?;
+    bcrypt_pbkdf(passphrase, salt, rounds, output);
+    Ok(())
+}
+
+fn validate_inputs(
+    password: &[u8],
+    salt: &[u8],
+    rounds: u32,
+    max_rounds: u32,
+    output_len: usize,
+) -> Result<(), OpenSshBcryptError> {
+    if !(1..=MAX_ROUNDS).contains(&rounds) || !(1..=MAX_ROUNDS).contains(&max_rounds) {
         return Err(OpenSshBcryptError::InvalidRounds);
+    }
+    if rounds > max_rounds {
+        return Err(OpenSshBcryptError::RoundsExceedLimit);
     }
     if password.is_empty() {
         return Err(OpenSshBcryptError::EmptyPassword);
@@ -118,28 +172,14 @@ pub fn derive_key(
         return Err(OpenSshBcryptError::InvalidOutputLength);
     }
 
-    let blocks = output_len.div_ceil(BLOCK_SIZE);
-    let full_output_len = blocks
-        .checked_mul(BLOCK_SIZE)
-        .ok_or(OpenSshBcryptError::InvalidOutputLength)?;
-    let mut key = Zeroizing::new(vec![0u8; full_output_len]);
-    let password_hash = sha512(password);
+    Ok(())
+}
 
-    let count_salt_len = salt
-        .len()
-        .checked_add(BLOCK_COUNTER_SIZE)
-        .ok_or(OpenSshBcryptError::InvalidSalt)?;
-    let mut count_salt = Zeroizing::new(Vec::with_capacity(count_salt_len));
-    count_salt.extend_from_slice(salt);
-
-    for block in 0..blocks {
-        let block_number = block
-            .checked_add(1)
-            .and_then(|number| u32::try_from(number).ok())
-            .ok_or(OpenSshBcryptError::InvalidOutputLength)?;
-        count_salt.extend_from_slice(&block_number.to_be_bytes());
-
-        let initial_salt_hash = sha512(count_salt.as_slice());
+fn bcrypt_pbkdf(password: &[u8], salt: &[u8], rounds: u32, output: &mut [u8]) {
+    let stride = output.len().div_ceil(BLOCK_SIZE);
+    let password_hash = sha512(&[password]);
+    for (block, counter) in (0..stride).zip(1_u32..) {
+        let initial_salt_hash = sha512(&[salt, &counter.to_be_bytes()]);
         let mut current = Zeroizing::new([0u8; BLOCK_SIZE]);
         bcrypt_hash(
             password_hash.as_slice(),
@@ -151,7 +191,7 @@ pub fn derive_key(
         accumulated.copy_from_slice(current.as_slice());
 
         for _ in 2..=rounds {
-            let round_salt_hash = sha512(current.as_slice());
+            let round_salt_hash = sha512(&[current.as_slice()]);
             bcrypt_hash(
                 password_hash.as_slice(),
                 round_salt_hash.as_slice(),
@@ -162,25 +202,15 @@ pub fn derive_key(
             }
         }
 
-        for (index, byte) in accumulated.iter().copied().enumerate() {
-            let position = index
-                .checked_mul(blocks)
-                .and_then(|position| position.checked_add(block))
-                .ok_or(OpenSshBcryptError::InvalidOutputLength)?;
-            let destination = key
-                .get_mut(position)
-                .ok_or(OpenSshBcryptError::InvalidOutputLength)?;
+        // OpenSSH interleaves the blocks, truncating each column at the end.
+        for (destination, &byte) in output[block..]
+            .iter_mut()
+            .step_by(stride)
+            .zip(accumulated.iter())
+        {
             *destination = byte;
         }
-        count_salt.truncate(salt.len());
     }
-
-    let result = key
-        .get(..output_len)
-        .ok_or(OpenSshBcryptError::InvalidOutputLength)?
-        .to_vec();
-    key.zeroize();
-    Ok(result)
 }
 
 /// Runs OpenSSH's 32-byte bcrypt hash over pre-hashed password and salt.
@@ -222,13 +252,17 @@ fn bcrypt_hash(password_hash: &[u8], salt_hash: &[u8], output: &mut [u8; BLOCK_S
     }
 }
 
-/// Hashes one input with `SHA-512` and wipes the digest buffer.
-fn sha512(bytes: &[u8]) -> Zeroizing<[u8; 64]> {
-    let mut digest = Sha512::digest(bytes);
-    let mut hash = [0u8; 64];
+/// Hashes slices without concatenating them and wipes the digest buffer.
+fn sha512(parts: &[&[u8]]) -> Zeroizing<[u8; 64]> {
+    let mut hasher = Sha512::new();
+    for part in parts {
+        hasher.update(part);
+    }
+    let mut digest = hasher.finalize();
+    let mut hash = Zeroizing::new([0u8; 64]);
     hash.copy_from_slice(digest.as_slice());
     digest.as_mut_slice().zeroize();
-    Zeroizing::new(hash)
+    hash
 }
 
 /// Reads one big-endian Blowfish word.
@@ -247,14 +281,17 @@ fn write_u32_be(bytes: &mut [u8], word: u32) {
 
 #[cfg(test)]
 mod tests {
-    use super::{OpenSshBcryptError, derive_key};
+    use super::{
+        DEFAULT_MAX_ROUNDS, MAX_ROUNDS, OpenSshBcryptError, derive_key, derive_key_into,
+        derive_key_with_max_rounds,
+    };
 
     #[test]
     fn matches_published_openssh_vector() {
         let derived = derive_key(b"password", b"salt", 4, 32)
             .expect("OpenSSH bcrypt vector should derive successfully");
         assert_eq!(
-            derived,
+            derived.as_slice(),
             decode_hex("5BBF0CC293587F1C3635555C27796598D47E579071BF427E9D8FBE842ABA34D9"),
         );
     }
@@ -268,6 +305,59 @@ mod tests {
         assert_eq!(
             derive_key(b"password", b"salt", 1, 0),
             Err(OpenSshBcryptError::InvalidOutputLength),
+        );
+    }
+
+    #[test]
+    fn matches_openbsd_two_block_vector_at_partial_lengths() {
+        // Prefixes of OpenBSD's published 64-byte vector (same stride of two).
+        // regress/lib/libutil/bcrypt_pbkdf/bcrypt_pbkdf_test.c, "bigger key".
+        let expected = decode_hex(concat!(
+            "e1367ec5151a33faac4cc1c144cd23fa15d5548493ecc99b9b5d9c0d3b27bec7",
+            "6227ea66088b849b20ab7aa478010246",
+        ));
+        let mut output = [0; 48];
+        derive_key_into(b"password", b"salt", 8, 8, &mut output).unwrap();
+        assert_eq!(output.as_slice(), expected);
+        assert_eq!(
+            derive_key_with_max_rounds(b"password", b"salt", 8, 16, 33)
+                .unwrap()
+                .as_slice(),
+            &expected[..33],
+        );
+        let short = derive_key(b"password", b"salt", 4, 17).unwrap();
+        assert_eq!(
+            short.as_slice(),
+            decode_hex("5bbf0cc293587f1c3635555c27796598d4")
+        );
+    }
+
+    #[test]
+    fn enforces_default_and_explicit_round_budgets() {
+        let rounds = DEFAULT_MAX_ROUNDS + 1;
+        assert_eq!(
+            derive_key(b"password", b"salt", rounds, 1),
+            Err(OpenSshBcryptError::RoundsExceedLimit),
+        );
+        assert_eq!(
+            derive_key_with_max_rounds(b"password", b"salt", 1, MAX_ROUNDS + 1, 1),
+            Err(OpenSshBcryptError::InvalidRounds),
+        );
+        // Check that an explicit higher budget passes validation without making
+        // the debug suite run thousands of bcrypt rounds.
+        assert_eq!(
+            super::validate_inputs(b"password", b"salt", rounds, rounds, 1),
+            Ok(())
+        );
+        let mut output = [0xa5; 17];
+        assert_eq!(
+            derive_key_into(b"password", b"salt", 4, 3, &mut output),
+            Err(OpenSshBcryptError::RoundsExceedLimit),
+        );
+        assert_eq!(output, [0xa5; 17]);
+        assert_eq!(
+            derive_key_into(b"password", b"", 1, 1, &mut output),
+            Err(OpenSshBcryptError::InvalidSalt)
         );
     }
 

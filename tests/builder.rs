@@ -362,6 +362,36 @@ fn setters_replace_and_clear_and_private_key_debug_is_redacted() {
 }
 
 #[test]
+fn rejects_noncanonical_and_reserved_extension_oids_before_signing() {
+    for (oid, error) in [
+        ("2.5.29.19", BuilderError::ReservedExtensionOid),
+        ("2.5.29.019", BuilderError::InvalidOid),
+        ("2.5.29.+19", BuilderError::InvalidOid),
+        ("1.2.3.099.1", BuilderError::InvalidOid),
+    ] {
+        let builder = || {
+            CertificateBuilder::new()
+                .subject(name("CN=Leaf"))
+                .extra_extension(oid, true, [0x30, 0x00])
+                .generate_ed25519()
+                .unwrap()
+        };
+        assert_eq!(builder().build().unwrap_err(), error);
+        assert_eq!(builder().build_request().unwrap_err(), error);
+    }
+    assert_eq!(
+        CertificateBuilder::new()
+            .subject(name("CN=Leaf"))
+            .extra_extension("1.2.3.99.1", false, [0x05, 0x00, 0x05, 0x00])
+            .generate_ed25519()
+            .unwrap()
+            .build()
+            .unwrap_err(),
+        BuilderError::Encoding,
+    );
+}
+
+#[test]
 fn builder_enforces_all_typed_error_variants() {
     let now = OffsetDateTime::now_utc().replace_nanosecond(0).unwrap();
     let end = now + Duration::days(30);

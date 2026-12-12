@@ -17,14 +17,11 @@ use sha2::{Digest, Sha256, Sha384, Sha512};
 use zeroize::{Zeroize, Zeroizing};
 
 use super::{BuilderError, RsaPadding, SigningHash, der};
+use crate::der::{
+    EC_OID, ED25519_OID, P256_CURVE_OID, P384_CURVE_OID, P521_CURVE_OID, RSA_OID, SHA256_OID,
+    SHA384_OID, SHA512_OID,
+};
 use crate::pem;
-
-const OID_ED25519: &str = "1.3.101.112";
-const OID_RSA_ENCRYPTION: &str = "1.2.840.113549.1.1.1";
-const OID_EC_PUBLIC_KEY: &str = "1.2.840.10045.2.1";
-const OID_P256_CURVE: &str = "1.2.840.10045.3.1.7";
-const OID_P384_CURVE: &str = "1.3.132.0.34";
-const OID_P521_CURVE: &str = "1.3.132.0.35";
 
 const OID_ECDSA_SHA256: &str = "1.2.840.10045.4.3.2";
 const OID_ECDSA_SHA384: &str = "1.2.840.10045.4.3.3";
@@ -35,10 +32,6 @@ const OID_RSA_SHA384: &str = "1.2.840.113549.1.1.12";
 const OID_RSA_SHA512: &str = "1.2.840.113549.1.1.13";
 const OID_RSASSA_PSS: &str = "1.2.840.113549.1.1.10";
 const OID_MGF1: &str = "1.2.840.113549.1.1.8";
-
-const OID_SHA256: &str = "2.16.840.1.101.3.4.2.1";
-const OID_SHA384: &str = "2.16.840.1.101.3.4.2.2";
-const OID_SHA512: &str = "2.16.840.1.101.3.4.2.3";
 
 const MIN_RSA_BITS: usize = 2048;
 const MAX_RSA_BITS: usize = 16384;
@@ -154,30 +147,29 @@ impl SubjectKey {
 
     pub(crate) fn from_pkcs8_der(der_bytes: &[u8]) -> Result<Self, BuilderError> {
         let info = PrivateKeyInfoRef::try_from(der_bytes).map_err(|_| BuilderError::InvalidKey)?;
-        let oid = info.algorithm.oid.to_string();
-        match oid.as_str() {
-            OID_ED25519 => {
+        match info.algorithm.oid.as_bytes() {
+            ED25519_OID => {
                 let signing = ed25519_dalek::SigningKey::from_pkcs8_der(der_bytes)
                     .map_err(|_| BuilderError::InvalidKey)?;
                 Self::from_ed25519(signing)
             }
-            OID_EC_PUBLIC_KEY => {
+            EC_OID => {
                 let curve_oid = info
                     .algorithm
                     .parameters_oid()
                     .map_err(|_| BuilderError::CurveRefused)?;
-                match curve_oid.to_string().as_str() {
-                    OID_P256_CURVE => {
+                match curve_oid.as_bytes() {
+                    P256_CURVE_OID => {
                         let secret = p256::SecretKey::from_pkcs8_der(der_bytes)
                             .map_err(|_| BuilderError::InvalidKey)?;
                         Self::from_p256(secret)
                     }
-                    OID_P384_CURVE => {
+                    P384_CURVE_OID => {
                         let secret = p384::SecretKey::from_pkcs8_der(der_bytes)
                             .map_err(|_| BuilderError::InvalidKey)?;
                         Self::from_p384(secret)
                     }
-                    OID_P521_CURVE => {
+                    P521_CURVE_OID => {
                         let secret = p521::SecretKey::from_pkcs8_der(der_bytes)
                             .map_err(|_| BuilderError::InvalidKey)?;
                         Self::from_p521(secret)
@@ -185,7 +177,7 @@ impl SubjectKey {
                     _ => Err(BuilderError::CurveRefused),
                 }
             }
-            OID_RSA_ENCRYPTION => {
+            RSA_OID => {
                 let key = rsa::PrivateKey::from_pkcs8_der(der_bytes)
                     .map_err(|_| BuilderError::InvalidKey)?;
                 validate_rsa_bits(usize::try_from(key.n().bit_width()).unwrap_or(0))?;
@@ -299,9 +291,7 @@ impl SubjectKey {
     }
 
     pub(crate) fn pkcs8_pem(&self) -> Result<Zeroizing<String>, BuilderError> {
-        pem::encode("PRIVATE KEY", &self.pkcs8_der)
-            .map(Zeroizing::new)
-            .map_err(|_| BuilderError::Encoding)
+        pem::encode_zeroizing("PRIVATE KEY", &self.pkcs8_der).map_err(|_| BuilderError::Encoding)
     }
 
     pub(crate) fn subject_key_identifier(&self) -> Result<[u8; 20], BuilderError> {
@@ -318,7 +308,7 @@ impl SubjectKey {
                 if hash.is_some() {
                     return Err(BuilderError::UnsupportedHash);
                 }
-                Ok(der::sequence(&der::oid(OID_ED25519)?))
+                Ok(der::sequence(&der::oid_tlv(ED25519_OID)))
             }
             KeyMaterial::P256(_) | KeyMaterial::P384(_) | KeyMaterial::P521(_) => {
                 let hash = hash.unwrap_or(SigningHash::Sha256);
@@ -418,11 +408,11 @@ fn hash_bytes(hash: SigningHash, input: &[u8]) -> Vec<u8> {
 
 fn encode_rsa_pss_alg_id(hash: SigningHash) -> Result<Vec<u8>, BuilderError> {
     let (hash_oid, salt_len) = match hash {
-        SigningHash::Sha256 => (OID_SHA256, 32_u8),
-        SigningHash::Sha384 => (OID_SHA384, 48_u8),
-        SigningHash::Sha512 => (OID_SHA512, 64_u8),
+        SigningHash::Sha256 => (SHA256_OID, 32_u8),
+        SigningHash::Sha384 => (SHA384_OID, 48_u8),
+        SigningHash::Sha512 => (SHA512_OID, 64_u8),
     };
-    let mut hash_alg_inner = der::oid(hash_oid)?;
+    let mut hash_alg_inner = der::oid_tlv(hash_oid);
     hash_alg_inner.extend_from_slice(&der::null());
     let hash_alg = der::sequence(&hash_alg_inner);
 

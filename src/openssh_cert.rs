@@ -11,24 +11,18 @@ use zeroize::Zeroizing;
 
 use crate::ED25519_ALGORITHM_IDENTIFIER;
 
-const ED25519_OID: &[u8] = &[0x2b, 0x65, 0x70];
-const RSA_OID: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01];
-const EC_OID: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
-const P256_CURVE_OID: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
+use crate::der::{
+    DerTlv as Tlv, EC_OID, ED25519_OID, P256_CURVE_OID, RSA_OID, has_tag, next_tlv,
+    parse_algorithm_identifier, validated_tlv, write_bit_string, write_integer_unsigned, write_oid,
+    write_sequence, write_tlv,
+};
+use crate::ssh_wire::{positive_mpint_magnitude, write_positive_mpint};
 
 const ED25519_CERT_TYPE: &str = "ssh-ed25519-cert-v01@openssh.com";
 const RSA_CERT_TYPE: &str = "ssh-rsa-cert-v01@openssh.com";
 const P256_CERT_TYPE: &str = "ecdsa-sha2-nistp256-cert-v01@openssh.com";
 const ED25519_KEY_TYPE: &str = "ssh-ed25519";
 const P256_KEY_TYPE: &str = "nistp256";
-
-const RSA_ALGORITHM_IDENTIFIER: &[u8] = &[
-    0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01, 0x05, 0x00,
-];
-const P256_ALGORITHM_IDENTIFIER: &[u8] = &[
-    0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a, 0x86, 0x48,
-    0xce, 0x3d, 0x03, 0x01, 0x07,
-];
 
 const CLASS_UNIVERSAL: u8 = 0;
 const CLASS_CONTEXT: u8 = 2;
@@ -41,7 +35,6 @@ const TAG_UTC_TIME: u32 = 23;
 const TAG_GENERALIZED_TIME: u32 = 24;
 const TAG_SEQUENCE: u32 = 16;
 
-const MAX_DER_DEPTH: usize = 64;
 const ED25519_PUBLIC_KEY_LENGTH: usize = 32;
 const ED25519_SIGNATURE_LENGTH: usize = 64;
 const P256_POINT_LENGTH: usize = 65;
@@ -363,7 +356,7 @@ struct X509KeyAndValidity {
 }
 
 fn parse_x509_certificate(der: &[u8]) -> Result<X509KeyAndValidity, OpenSshCertError> {
-    let certificate = validate_der_tree(der).map_err(|()| OpenSshCertError::InvalidCertificate)?;
+    let certificate = validated_tlv(der).map_err(|_| OpenSshCertError::InvalidCertificate)?;
     if !has_tag(certificate, CLASS_UNIVERSAL, TAG_SEQUENCE, true) {
         return Err(OpenSshCertError::InvalidCertificate);
     }
@@ -401,9 +394,7 @@ fn parse_tbs_certificate(tbs_certificate: Tlv<'_>) -> Result<X509KeyAndValidity,
     } else {
         first
     };
-    if !has_tag(serial, CLASS_UNIVERSAL, TAG_INTEGER, false)
-        || !valid_integer_content(serial.content)
-    {
+    if !has_tag(serial, CLASS_UNIVERSAL, TAG_INTEGER, false) {
         return Err(OpenSshCertError::InvalidCertificate);
     }
 
@@ -463,10 +454,7 @@ fn parse_version(version: Tlv<'_>) -> Result<(), OpenSshCertError> {
     }
     let mut fields = version.content;
     let value = next_tlv(&mut fields).map_err(|()| OpenSshCertError::InvalidCertificate)?;
-    if !has_tag(value, CLASS_UNIVERSAL, TAG_INTEGER, false)
-        || !fields.is_empty()
-        || !valid_integer_content(value.content)
-    {
+    if !has_tag(value, CLASS_UNIVERSAL, TAG_INTEGER, false) || !fields.is_empty() {
         return Err(OpenSshCertError::InvalidCertificate);
     }
     if value.content != [0] && value.content != [1] && value.content != [2] {
@@ -527,28 +515,6 @@ fn parse_subject_public_key_info(
     }
 
     parse_spki_key(identifier, subject_public_key)
-}
-
-fn parse_algorithm_identifier(algorithm: Tlv<'_>) -> Result<(&[u8], Option<Tlv<'_>>), ()> {
-    if !has_tag(algorithm, CLASS_UNIVERSAL, TAG_SEQUENCE, true) {
-        return Err(());
-    }
-
-    let mut fields = algorithm.content;
-    let oid = next_tlv(&mut fields)?;
-    if !has_tag(oid, CLASS_UNIVERSAL, TAG_OID, false) || !valid_oid_content(oid.content) {
-        return Err(());
-    }
-    let parameters = if fields.is_empty() {
-        None
-    } else {
-        let parameters = next_tlv(&mut fields)?;
-        if !fields.is_empty() {
-            return Err(());
-        }
-        Some(parameters)
-    };
-    Ok((oid.content, parameters))
 }
 
 fn parse_spki_key(
@@ -618,7 +584,7 @@ fn bit_string_with_unused_bits(
 }
 
 fn parse_rsa_public_key(der: &[u8]) -> Result<(Vec<u8>, Vec<u8>), OpenSshCertError> {
-    let sequence = validate_der_tree(der).map_err(|()| OpenSshCertError::InvalidCertificate)?;
+    let sequence = validated_tlv(der).map_err(|_| OpenSshCertError::InvalidCertificate)?;
     if !has_tag(sequence, CLASS_UNIVERSAL, TAG_SEQUENCE, true) {
         return Err(OpenSshCertError::InvalidCertificate);
     }
@@ -635,15 +601,13 @@ fn parse_rsa_public_key(der: &[u8]) -> Result<(Vec<u8>, Vec<u8>), OpenSshCertErr
 }
 
 fn positive_der_integer(integer: Tlv<'_>) -> Result<Vec<u8>, OpenSshCertError> {
-    if !has_tag(integer, CLASS_UNIVERSAL, TAG_INTEGER, false)
-        || !valid_integer_content(integer.content)
-    {
+    if !has_tag(integer, CLASS_UNIVERSAL, TAG_INTEGER, false) {
         return Err(OpenSshCertError::InvalidCertificate);
     }
 
     match integer.content.split_first() {
         Some((0, rest)) if rest.first().is_some_and(|byte| byte & 0x80 != 0) => Ok(rest.to_vec()),
-        Some((first, _)) if first & 0x80 == 0 => Ok(integer.content.to_vec()),
+        Some((first, _)) if *first != 0 && first & 0x80 == 0 => Ok(integer.content.to_vec()),
         _ => Err(OpenSshCertError::InvalidCertificate),
     }
 }
@@ -836,81 +800,39 @@ fn build_signature_blob(
 }
 
 fn build_subject_public_key_info(key: &CertifiedPublicKey) -> Result<Vec<u8>, OpenSshCertError> {
-    match key {
-        CertifiedPublicKey::Ed25519(public_key) => {
-            let mut content = ED25519_ALGORITHM_IDENTIFIER.to_vec();
-            write_der_bit_string(&mut content, public_key)?;
-            der_tlv(0x30, &content)
-        }
-        CertifiedPublicKey::Rsa { exponent, modulus } => {
-            let mut rsa_content = Vec::new();
-            write_der_positive_integer(&mut rsa_content, modulus)?;
-            write_der_positive_integer(&mut rsa_content, exponent)?;
-            let rsa_public_key = der_tlv(0x30, &rsa_content)?;
-            let mut content = RSA_ALGORITHM_IDENTIFIER.to_vec();
-            write_der_bit_string(&mut content, &rsa_public_key)?;
-            der_tlv(0x30, &content)
-        }
-        CertifiedPublicKey::EcdsaP256(point) => {
-            let mut content = P256_ALGORITHM_IDENTIFIER.to_vec();
-            write_der_bit_string(&mut content, point)?;
-            der_tlv(0x30, &content)
-        }
-    }
-}
-
-fn write_der_bit_string(output: &mut Vec<u8>, payload: &[u8]) -> Result<(), OpenSshCertError> {
-    let bit_string = der_tlv(0x03, &[[0].as_slice(), payload].concat())?;
-    output.extend_from_slice(&bit_string);
-    Ok(())
-}
-
-fn write_der_positive_integer(output: &mut Vec<u8>, value: &[u8]) -> Result<(), OpenSshCertError> {
-    if value.is_empty() || value.first() == Some(&0) {
+    if let CertifiedPublicKey::Rsa { exponent, modulus } = key
+        && (exponent.first().is_none_or(|&byte| byte == 0)
+            || modulus.first().is_none_or(|&byte| byte == 0))
+    {
         return Err(OpenSshCertError::InvalidCertificate);
     }
-    let encoded = if value.first().is_some_and(|byte| byte & 0x80 != 0) {
-        let mut positive = Vec::with_capacity(value.len() + 1);
-        positive.push(0);
-        positive.extend_from_slice(value);
-        der_tlv(0x02, &positive)?
-    } else {
-        der_tlv(0x02, value)?
-    };
-    output.extend_from_slice(&encoded);
-    Ok(())
-}
-
-fn der_tlv(tag: u8, content: &[u8]) -> Result<Vec<u8>, OpenSshCertError> {
-    let length = content.len();
-    let mut encoded_length = Vec::new();
-    if length >= 128 {
-        let bytes = length.to_be_bytes();
-        let first = bytes
-            .iter()
-            .position(|byte| *byte != 0)
-            .ok_or(OpenSshCertError::InvalidCertificate)?;
-        let significant = bytes
-            .get(first..)
-            .ok_or(OpenSshCertError::InvalidCertificate)?;
-        if significant.len() > 127 {
-            return Err(OpenSshCertError::InvalidCertificate);
+    let mut out = Vec::new();
+    write_sequence(&mut out, |out| match key {
+        CertifiedPublicKey::Ed25519(public_key) => {
+            out.extend_from_slice(ED25519_ALGORITHM_IDENTIFIER);
+            write_bit_string(out, public_key);
         }
-        encoded_length.push(
-            0x80 | u8::try_from(significant.len())
-                .map_err(|_| OpenSshCertError::InvalidCertificate)?,
-        );
-        encoded_length.extend_from_slice(significant);
-    } else {
-        encoded_length
-            .push(u8::try_from(length).map_err(|_| OpenSshCertError::InvalidCertificate)?);
-    }
-
-    let mut encoded = Vec::with_capacity(1 + encoded_length.len() + content.len());
-    encoded.push(tag);
-    encoded.extend_from_slice(&encoded_length);
-    encoded.extend_from_slice(content);
-    Ok(encoded)
+        CertifiedPublicKey::Rsa { exponent, modulus } => {
+            write_sequence(out, |out| {
+                write_oid(out, RSA_OID);
+                write_tlv(out, 0x05, &[]);
+            });
+            let mut rsa = Vec::new();
+            write_sequence(&mut rsa, |out| {
+                write_integer_unsigned(out, modulus);
+                write_integer_unsigned(out, exponent);
+            });
+            write_bit_string(out, &rsa);
+        }
+        CertifiedPublicKey::EcdsaP256(point) => {
+            write_sequence(out, |out| {
+                write_oid(out, EC_OID);
+                write_oid(out, P256_CURVE_OID);
+            });
+            write_bit_string(out, point);
+        }
+    });
+    Ok(out)
 }
 
 fn validate_nonce(nonce: &[u8]) -> Result<(), OpenSshCertError> {
@@ -928,17 +850,7 @@ fn write_ssh_string(output: &mut Vec<u8>, value: &[u8]) -> Result<(), OpenSshCer
 }
 
 fn write_ssh_mpint(output: &mut Vec<u8>, value: &[u8]) -> Result<(), OpenSshCertError> {
-    if value.is_empty() || value.first() == Some(&0) {
-        return Err(OpenSshCertError::InvalidCertificate);
-    }
-    if value.first().is_some_and(|byte| byte & 0x80 != 0) {
-        let mut encoded = Vec::with_capacity(value.len() + 1);
-        encoded.push(0);
-        encoded.extend_from_slice(value);
-        write_ssh_string(output, &encoded)
-    } else {
-        write_ssh_string(output, value)
-    }
+    write_positive_mpint(output, value).map_err(|_| OpenSshCertError::InvalidCertificate)
 }
 
 fn read_ssh_string<'a>(remaining: &mut &'a [u8]) -> Result<&'a [u8], OpenSshCertError> {
@@ -960,19 +872,7 @@ fn read_ssh_string<'a>(remaining: &mut &'a [u8]) -> Result<&'a [u8], OpenSshCert
 }
 
 fn read_ssh_mpint<'a>(remaining: &mut &'a [u8]) -> Result<&'a [u8], OpenSshCertError> {
-    let encoded = read_ssh_string(remaining)?;
-    let value = if encoded.first() == Some(&0) {
-        encoded.get(1..).ok_or(OpenSshCertError::InvalidSsh)?
-    } else {
-        encoded
-    };
-    if value.is_empty()
-        || value.first() == Some(&0)
-        || value.first().is_some_and(|byte| byte & 0x80 != 0)
-    {
-        return Err(OpenSshCertError::InvalidSsh);
-    }
-    Ok(value)
+    positive_mpint_magnitude(read_ssh_string(remaining)?).map_err(|_| OpenSshCertError::InvalidSsh)
 }
 
 fn read_u32(remaining: &mut &[u8]) -> Result<u32, OpenSshCertError> {
@@ -1230,236 +1130,6 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     era * 146_097 + day_of_era - 719_468
 }
 
-#[derive(Clone, Copy)]
-struct Tlv<'a> {
-    class: u8,
-    constructed: bool,
-    number: u32,
-    content: &'a [u8],
-    total_len: usize,
-}
-
-fn validate_der_tree(input: &[u8]) -> Result<Tlv<'_>, ()> {
-    let tlv = read_tlv(input)?;
-    if tlv.total_len != input.len() {
-        return Err(());
-    }
-    validate_der_tlv(tlv, 0)?;
-    Ok(tlv)
-}
-
-fn validate_der_tlv(tlv: Tlv<'_>, depth: usize) -> Result<(), ()> {
-    if depth > MAX_DER_DEPTH || !valid_tag_shape(tlv) {
-        return Err(());
-    }
-    if !tlv.constructed {
-        return validate_primitive_tlv(tlv);
-    }
-
-    let mut children = tlv.content;
-    while !children.is_empty() {
-        let child = read_tlv(children)?;
-        let child_depth = depth.checked_add(1).ok_or(())?;
-        validate_der_tlv(child, child_depth)?;
-        children = children.get(child.total_len..).ok_or(())?;
-    }
-    Ok(())
-}
-
-fn validate_primitive_tlv(tlv: Tlv<'_>) -> Result<(), ()> {
-    if tlv.class != CLASS_UNIVERSAL {
-        return Ok(());
-    }
-    match tlv.number {
-        1 => {
-            if tlv.content == [0x00] || tlv.content == [0xff] {
-                Ok(())
-            } else {
-                Err(())
-            }
-        }
-        2 | 10 => {
-            if valid_integer_content(tlv.content) {
-                Ok(())
-            } else {
-                Err(())
-            }
-        }
-        3 => {
-            if valid_bit_string_content(tlv.content) {
-                Ok(())
-            } else {
-                Err(())
-            }
-        }
-        5 => {
-            if tlv.content.is_empty() {
-                Ok(())
-            } else {
-                Err(())
-            }
-        }
-        6 | 13 => {
-            if valid_oid_content(tlv.content) {
-                Ok(())
-            } else {
-                Err(())
-            }
-        }
-        _ => Ok(()),
-    }
-}
-
-fn valid_tag_shape(tlv: Tlv<'_>) -> bool {
-    if tlv.class != CLASS_UNIVERSAL {
-        return true;
-    }
-    match tlv.number {
-        0 | 15 => false,
-        1..=7 | 9..=10 | 12..=14 | 18..=28 | 30..=36 => !tlv.constructed,
-        8 | 11 | 16 | 17 | 29 => tlv.constructed,
-        _ => true,
-    }
-}
-
-fn read_tlv(input: &[u8]) -> Result<Tlv<'_>, ()> {
-    if input.is_empty() {
-        return Err(());
-    }
-    let (tag_len, class, constructed, number) = parse_tag(input)?;
-    let length_input = input.get(tag_len..).ok_or(())?;
-    let (length_len, length) = parse_length(length_input)?;
-    let header_len = tag_len.checked_add(length_len).ok_or(())?;
-    let total_len = header_len.checked_add(length).ok_or(())?;
-    if total_len > input.len() {
-        return Err(());
-    }
-    let content = input.get(header_len..total_len).ok_or(())?;
-    Ok(Tlv {
-        class,
-        constructed,
-        number,
-        content,
-        total_len,
-    })
-}
-
-fn next_tlv<'a>(remaining: &mut &'a [u8]) -> Result<Tlv<'a>, ()> {
-    let input = *remaining;
-    let tlv = read_tlv(input)?;
-    *remaining = input.get(tlv.total_len..).ok_or(())?;
-    Ok(tlv)
-}
-
-fn parse_tag(input: &[u8]) -> Result<(usize, u8, bool, u32), ()> {
-    let first = *input.first().ok_or(())?;
-    let class = first >> 6;
-    let constructed = first & 0x20 != 0;
-    let first_number = first & 0x1f;
-    if first_number != 0x1f {
-        return Ok((1, class, constructed, u32::from(first_number)));
-    }
-
-    let mut index = 1;
-    let mut number = 0u32;
-    let mut first_octet = true;
-    loop {
-        let byte = *input.get(index).ok_or(())?;
-        index += 1;
-        if first_octet && (byte == 0 || byte == 0x80) {
-            return Err(());
-        }
-        first_octet = false;
-        number = number
-            .checked_mul(128)
-            .and_then(|value| value.checked_add(u32::from(byte & 0x7f)))
-            .ok_or(())?;
-        if byte & 0x80 == 0 {
-            if number < 31 {
-                return Err(());
-            }
-            return Ok((index, class, constructed, number));
-        }
-    }
-}
-
-fn parse_length(input: &[u8]) -> Result<(usize, usize), ()> {
-    let first = *input.first().ok_or(())?;
-    if first < 0x80 {
-        return Ok((1, usize::from(first)));
-    }
-    if first == 0x80 {
-        return Err(());
-    }
-
-    let octets = usize::from(first & 0x7f);
-    if octets == 0 || octets > size_of::<usize>() || input.len() < 1 + octets || input[1] == 0 {
-        return Err(());
-    }
-    let mut length = 0usize;
-    for byte in &input[1..=octets] {
-        length = length
-            .checked_mul(256)
-            .and_then(|value| value.checked_add(usize::from(*byte)))
-            .ok_or(())?;
-    }
-    if length < 128 {
-        return Err(());
-    }
-    Ok((1 + octets, length))
-}
-
-fn valid_integer_content(content: &[u8]) -> bool {
-    let Some(first) = content.first() else {
-        return false;
-    };
-    let Some(second) = content.get(1) else {
-        return true;
-    };
-    let redundant_positive = *first == 0x00 && *second & 0x80 == 0;
-    let redundant_negative = *first == 0xff && *second & 0x80 != 0;
-    !redundant_positive && !redundant_negative
-}
-
-fn valid_bit_string_content(content: &[u8]) -> bool {
-    let Some((unused, payload)) = content.split_first() else {
-        return true;
-    };
-    if *unused > 7 || (payload.is_empty() && *unused != 0) {
-        return false;
-    }
-    if *unused == 0 {
-        return true;
-    }
-    let Some(last) = payload.last() else {
-        return false;
-    };
-    let mask = (1_u8 << *unused) - 1;
-    *last & mask == 0
-}
-
-fn valid_oid_content(content: &[u8]) -> bool {
-    let Some(last) = content.last() else {
-        return false;
-    };
-    if *last & 0x80 != 0 {
-        return false;
-    }
-
-    let mut component_start = true;
-    for byte in content {
-        if component_start && *byte == 0x80 {
-            return false;
-        }
-        component_start = byte & 0x80 == 0;
-    }
-    true
-}
-
-fn has_tag(tlv: Tlv<'_>, class: u8, number: u32, constructed: bool) -> bool {
-    tlv.class == class && tlv.number == number && tlv.constructed == constructed
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
@@ -1639,7 +1309,7 @@ mod tests {
             constructed: false,
             number,
             content,
-            total_len: content.len() + 2,
+            encoded: &[],
         }
     }
 
@@ -1670,7 +1340,7 @@ mod tests {
             constructed: true,
             number: TAG_SEQUENCE,
             content: &content,
-            total_len: content.len() + 2,
+            encoded: &[],
         })
     }
 
