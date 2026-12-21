@@ -63,28 +63,23 @@ pub(in crate::pkcs12) fn encode(
     Ok(pfx)
 }
 
-// Size the full envelope before deriving any keys. Serialize the small fixed
-// fields with the real writers so parameter or INTEGER widths cannot drift.
+// Size the full envelope before deriving any keys without allocating temporary
+// buffers or constructing placeholder salts/IVs.
 fn pfx_len(
     cert_ciphertext: usize,
     key_ciphertext: usize,
     attrs: usize,
     rounds: u32,
 ) -> Option<usize> {
-    let mut pbes2 = Vec::new();
-    write_pbes2(&mut pbes2, &[0; SALT_BYTES], rounds, &[0; BLOCK_BYTES]);
-    let mut mac = Vec::new();
-    write_mac_data(&mut mac, &[0; DIGEST_BYTES], &[0; SALT_BYTES], rounds);
+    let pbes2 = pbes2_len(rounds)?;
+    let mac = mac_data_len(rounds)?;
 
-    let encrypted_content_info = tlv_len([
-        tlv_size(DATA.len()),
-        pbes2.len(),
-        tlv_len([cert_ciphertext])?,
-    ])?;
+    let encrypted_content_info =
+        tlv_len([tlv_size(DATA.len()), pbes2, tlv_len([cert_ciphertext])?])?;
     let encrypted_data = tlv_len([3, encrypted_content_info])?; // version INTEGER 0
     let cert_safe = content_info_len(ENCRYPTED_DATA, encrypted_data)?;
 
-    let encrypted_key = tlv_len([pbes2.len(), tlv_len([key_ciphertext])?])?;
+    let encrypted_key = tlv_len([pbes2, tlv_len([key_ciphertext])?])?;
     let key_bag = tlv_len([
         tlv_size(SHROUDED_KEY_BAG.len()),
         tlv_len([encrypted_key])?,
@@ -93,7 +88,36 @@ fn pfx_len(
     let key_safe = content_info_len(DATA, tlv_len([tlv_len([key_bag])?])?)?;
 
     let auth_safe = tlv_len([cert_safe, key_safe])?;
-    tlv_len([3, content_info_len(DATA, tlv_len([auth_safe])?)?, mac.len()]) // version INTEGER 3
+    tlv_len([3, content_info_len(DATA, tlv_len([auth_safe])?)?, mac]) // version INTEGER 3
+}
+
+fn integer_len(n: u32) -> usize {
+    let bytes = n.to_be_bytes();
+    let first = bytes
+        .iter()
+        .position(|&b| b != 0)
+        .unwrap_or(bytes.len() - 1);
+    let body = &bytes[first..];
+    tlv_size(body.len() + usize::from(body[0] >= 0x80))
+}
+
+fn algorithm_len(oid: &[u8], params_len: usize) -> Option<usize> {
+    tlv_len([tlv_size(oid.len()), params_len])
+}
+
+fn pbes2_len(rounds: u32) -> Option<usize> {
+    let hmac_sha256 = algorithm_len(HMAC_SHA256, tlv_size(0))?;
+    let pbkdf2_params = tlv_len([tlv_size(SALT_BYTES), integer_len(rounds), hmac_sha256])?;
+    let pbkdf2 = algorithm_len(PBKDF2, pbkdf2_params)?;
+    let aes256_cbc = algorithm_len(AES256_CBC, tlv_size(BLOCK_BYTES))?;
+    algorithm_len(PBES2, tlv_len([pbkdf2, aes256_cbc])?)
+}
+
+fn mac_data_len(rounds: u32) -> Option<usize> {
+    let sha256 = algorithm_len(SHA256_OID, tlv_size(0))?;
+    let digest_info = tlv_len([sha256, tlv_size(DIGEST_BYTES)])?;
+    let iter = if rounds == 1 { 0 } else { integer_len(rounds) };
+    tlv_len([digest_info, tlv_size(SALT_BYTES), iter])
 }
 
 fn bounded_sum<const N: usize>(parts: [usize; N]) -> Option<usize> {
