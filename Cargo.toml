@@ -1,7 +1,7 @@
 [package]
 name = "neotales-x509"
 description = "Classical and post-quantum X.509 PKI and CSRs, certificate inspection, PEM, PKCS#12, and SSH conversions"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT"
