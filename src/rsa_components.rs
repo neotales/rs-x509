@@ -3,6 +3,11 @@
 #[cfg(any(feature = "openssh-cert", feature = "ssh-keypair"))]
 use p256::elliptic_curve::bigint::{ByteOrder, Encoding as _};
 #[cfg(feature = "pki")]
+use p256::elliptic_curve::bigint::{
+    Odd,
+    modular::{BoxedMontyForm, BoxedMontyParams},
+};
+#[cfg(feature = "pki")]
 use p256::pkcs8::{PrivateKeyInfoRef, SubjectPublicKeyInfoRef};
 #[cfg(feature = "pki")]
 use pkcs1::{
@@ -109,6 +114,70 @@ pub(crate) fn encode_pkcs1(key: &rsa::PrivateKey) -> pkcs1::Result<SecretDocumen
         coefficient: UintRef::new(&qinv_bytes)?,
         other_prime_infos: None,
     })?)
+}
+
+#[cfg(feature = "pki")]
+pub(crate) fn verify_primality(key: &rsa::PrivateKey) -> bool {
+    if key.validate().is_err() {
+        return false;
+    }
+    let primes = key.primes();
+    if primes.len() != 2 {
+        return false;
+    }
+    primes.iter().all(is_probable_prime)
+}
+
+#[cfg(feature = "pki")]
+fn is_probable_prime(odd_n: &Odd<BoxedUint>) -> bool {
+    const BASES: [u32; 20] = [
+        2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71,
+    ];
+    let n = odd_n.as_ref();
+    let bits = n.bits_precision();
+    let one = BoxedUint::one_with_precision(bits);
+    let Ok(two) = BoxedUint::from_be_slice(&2_u32.to_be_bytes(), bits) else {
+        return false;
+    };
+    if n <= &two {
+        return false;
+    }
+    let n_minus_1 = n.wrapping_sub(&one);
+    let trailing_zeros = n_minus_1.trailing_zeros();
+    if trailing_zeros == 0 {
+        return false;
+    }
+    let d = n_minus_1
+        .shr_vartime(trailing_zeros)
+        .unwrap_or_else(|| one.clone());
+    let params = BoxedMontyParams::new_vartime(odd_n.clone());
+    let monty_one = BoxedMontyForm::one(&params);
+    let monty_neg_one = BoxedMontyForm::new(n_minus_1, &params);
+
+    for base in BASES {
+        let Ok(a) = BoxedUint::from_be_slice(&base.to_be_bytes(), bits) else {
+            return false;
+        };
+        if a >= *n {
+            continue;
+        }
+        let mut x = BoxedMontyForm::new(a, &params).pow(&d);
+        if x == monty_one || x == monty_neg_one {
+            continue;
+        }
+        let mut passed = false;
+        for _ in 1..trailing_zeros {
+            x = x.square();
+            if x == monty_neg_one {
+                passed = true;
+                break;
+            }
+        }
+        if !passed {
+            return false;
+        }
+    }
+    true
 }
 
 #[cfg(feature = "pki")]

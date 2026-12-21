@@ -341,23 +341,55 @@ fn scan_block<'a>(input: &'a str, label: &str) -> Result<(Block<'a>, &'a str), P
 
 impl Block<'_> {
     fn decode(self) -> Result<Zeroizing<Vec<u8>>, PemError> {
-        let mut scratch = Zeroizing::new(Vec::new());
-        let encoded = if self.body.len() == self.encoded_len {
-            self.body.as_bytes()
-        } else {
-            scratch.reserve_exact(self.encoded_len);
-            scratch.extend(
-                self.body
-                    .bytes()
-                    .filter(|&byte| !whitespace(char::from(byte))),
-            );
-            &scratch
-        };
         let mut decoded = Zeroizing::new(vec![0; self.decoded_len]);
-        let written = STANDARD
-            .decode_slice(encoded, &mut decoded)
-            .map_err(|_| PemError::Base64)?;
-        debug_assert_eq!(written, self.decoded_len);
+        if self.body.len() == self.encoded_len {
+            let written = STANDARD
+                .decode_slice(self.body.as_bytes(), &mut decoded)
+                .map_err(|_| PemError::Base64)?;
+            debug_assert_eq!(written, self.decoded_len);
+            return Ok(decoded);
+        }
+
+        // Stream directly into the final buffer with zero intermediate heap allocation.
+        let mut out_pos = 0_usize;
+        let mut chunk = Zeroizing::new([0_u8; 64]);
+        let mut chunk_len = 0_usize;
+
+        for line in self.body.split('\n') {
+            let trimmed = line.strip_suffix('\r').unwrap_or(line);
+            if chunk_len == 0
+                && !trimmed.is_empty()
+                && trimmed.len().is_multiple_of(4)
+                && !trimmed.bytes().any(|b| whitespace(char::from(b)))
+            {
+                let written = STANDARD
+                    .decode_slice(trimmed.as_bytes(), &mut decoded[out_pos..])
+                    .map_err(|_| PemError::Base64)?;
+                out_pos += written;
+                continue;
+            }
+            for byte in trimmed.bytes() {
+                if whitespace(char::from(byte)) {
+                    continue;
+                }
+                chunk[chunk_len] = byte;
+                chunk_len += 1;
+                if chunk_len == chunk.len() {
+                    let written = STANDARD
+                        .decode_slice(&chunk[..], &mut decoded[out_pos..])
+                        .map_err(|_| PemError::Base64)?;
+                    out_pos += written;
+                    chunk_len = 0;
+                }
+            }
+        }
+        if chunk_len > 0 {
+            let written = STANDARD
+                .decode_slice(&chunk[..chunk_len], &mut decoded[out_pos..])
+                .map_err(|_| PemError::Base64)?;
+            out_pos += written;
+        }
+        debug_assert_eq!(out_pos, self.decoded_len);
         Ok(decoded)
     }
 }

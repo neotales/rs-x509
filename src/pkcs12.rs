@@ -21,6 +21,8 @@ use crate::{BuilderError, Certificate, PrivateKey};
 mod crypto;
 mod wire;
 
+pub(crate) use wire::{decode_encrypted_pkcs8, encode_encrypted_pkcs8};
+
 /// Default iteration count for each export KDF.
 pub const DEFAULT_ITERATIONS: u32 = 100_000;
 /// Minimum iteration count for export and strict import.

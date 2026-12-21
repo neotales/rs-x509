@@ -306,6 +306,27 @@ impl<'a> Pbes2<'a> {
     }
 }
 
+pub(crate) fn decode_encrypted_pkcs8(
+    der: &[u8],
+    passphrase: &str,
+    policy: &Pkcs12ImportPolicy,
+) -> Result<Zeroizing<Vec<u8>>, Pkcs12Error> {
+    if der.len() > crate::pkcs12::MAX_PFX_BYTES {
+        return Err(Pkcs12Error::LimitExceeded);
+    }
+    if passphrase.is_empty() || passphrase.len() > crate::pkcs12::MAX_PASSWORD_BYTES {
+        return Err(Pkcs12Error::InvalidPassword);
+    }
+    let mut info = exact(der, SEQUENCE)?.content;
+    let mut budget = Budget {
+        policy,
+        remaining_iterations: policy.max_iterations,
+    };
+    let pbes2 = Pbes2::parse(&mut info, &mut budget)?;
+    let ciphertext = exact(info, OCTETS)?.content;
+    pbes2.open(ciphertext, passphrase)
+}
+
 fn check_salt(salt: &[u8], policy: &Pkcs12ImportPolicy) -> Result<(), Pkcs12Error> {
     if salt.is_empty() {
         Err(Pkcs12Error::InvalidDer)

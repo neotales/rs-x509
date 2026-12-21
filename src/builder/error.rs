@@ -25,6 +25,8 @@ pub enum BuilderError {
     IssuerNotCa,
     /// The issuer lacks Key Usage granting certificate signing.
     IssuerLacksKeyCertSign,
+    /// The issuer lacks Key Usage granting CRL signing.
+    IssuerLacksCrlSign,
     /// The issuance clock is outside the issuer's validity interval.
     IssuerExpired,
     /// The child validity interval is not contained in the issuer's.
@@ -69,6 +71,10 @@ pub enum BuilderError {
     InvalidAuthorityInfoAccess,
     /// A CRL Distribution Point URI is malformed.
     InvalidCrlDistributionPoint,
+    /// A CRL is malformed or its schedule/entries are invalid.
+    InvalidCrl,
+    /// Name Constraints are empty, malformed, or attached to a non-CA.
+    InvalidNameConstraints,
     /// The certificate chain is empty.
     EmptyChain,
     /// The operating system could not supply randomness.
@@ -100,6 +106,7 @@ impl fmt::Display for BuilderError {
                 "issuer requires critical CA Basic Constraints and a nonempty subject"
             }
             Self::IssuerLacksKeyCertSign => "issuer Key Usage must grant keyCertSign",
+            Self::IssuerLacksCrlSign => "issuer Key Usage must grant cRLSign",
             Self::IssuerExpired => "issuance time is outside the issuer validity interval",
             Self::ValidityExceedsIssuer => {
                 "child validity must fit in the issuer validity interval"
@@ -130,6 +137,10 @@ impl fmt::Display for BuilderError {
             Self::InvalidSan => "missing or malformed subject alternative name",
             Self::InvalidAuthorityInfoAccess => "invalid authority information access URI",
             Self::InvalidCrlDistributionPoint => "invalid CRL distribution point URI",
+            Self::InvalidCrl => "invalid X.509 v2 CRL or CRL parameters",
+            Self::InvalidNameConstraints => {
+                "name constraints require a CA profile and valid non-empty subtrees"
+            }
             Self::EmptyChain => "certificate chain must contain at least one certificate",
             Self::Entropy => "operating-system entropy unavailable",
             Self::Encoding => "artifact encoding failed",

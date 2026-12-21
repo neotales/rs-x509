@@ -7,6 +7,8 @@ use std::{
 #[cfg(feature = "pki")]
 use super::{BuilderError, KeyAlgorithm};
 use super::{name, wire};
+#[cfg(feature = "pki")]
+use crate::der::NAME_CONSTRAINTS_OID;
 use crate::der::{
     AIA_OID, AKI_OID, BASIC_CONSTRAINTS_OID, CERTIFICATE_POLICIES_OID, CRL_DISTRIBUTION_POINTS_OID,
     DerError, DerTlv, EKU_OID, KEY_USAGE_OID, SAN_OID, SKI_OID, has_tag, validate_der,
@@ -32,6 +34,124 @@ const MAX_EKUS: usize = 64;
 pub(super) const MAX_POLICY_OIDS: usize = 64;
 pub(super) const MAX_AIA_ENTRIES: usize = 64;
 pub(super) const MAX_CRL_DP_ENTRIES: usize = 64;
+#[cfg(feature = "pki")]
+pub(super) const MAX_NAME_CONSTRAINTS: usize = 64;
+
+/// A single RFC 5280 §4.2.1.10 `GeneralSubtree` for Name Constraints.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum GeneralSubtree {
+    /// DNS subtree (e.g. `"example.com"` or `".example.com"`).
+    Dns(String),
+    /// Email/RFC 822 subtree (mailbox or domain).
+    Email(String),
+    /// URI host subtree.
+    Uri(String),
+    /// IPv4 network and mask (`network || mask`, 8 octets in DER).
+    IpV4 {
+        /// Base IPv4 network address.
+        network: Ipv4Addr,
+        /// Subnet mask (e.g. `255.255.255.0`).
+        mask: Ipv4Addr,
+    },
+    /// IPv6 network and mask (`network || mask`, 32 octets in DER).
+    IpV6 {
+        /// Base IPv6 network address.
+        network: Ipv6Addr,
+        /// Subnet mask.
+        mask: Ipv6Addr,
+    },
+}
+
+impl GeneralSubtree {
+    /// Constructs an IPv4 CIDR subtree from a network address and prefix length (`0..=32`).
+    ///
+    /// # Errors
+    /// Returns [`BuilderError::InvalidNameConstraints`] if `prefix_len > 32` or
+    /// if host bits outside `prefix_len` are set.
+    #[cfg(feature = "pki")]
+    pub fn ipv4_cidr(network: Ipv4Addr, prefix_len: u8) -> Result<Self, BuilderError> {
+        if prefix_len > 32 {
+            return Err(BuilderError::InvalidNameConstraints);
+        }
+        let mask_u32 = if prefix_len == 0 {
+            0
+        } else {
+            !0_u32 << (32 - prefix_len)
+        };
+        if u32::from(network) & !mask_u32 != 0 {
+            return Err(BuilderError::InvalidNameConstraints);
+        }
+        Ok(Self::IpV4 {
+            network,
+            mask: Ipv4Addr::from(mask_u32),
+        })
+    }
+
+    /// Constructs an IPv6 CIDR subtree from a network address and prefix length (`0..=128`).
+    ///
+    /// # Errors
+    /// Returns [`BuilderError::InvalidNameConstraints`] if `prefix_len > 128` or
+    /// if host bits outside `prefix_len` are set.
+    #[cfg(feature = "pki")]
+    pub fn ipv6_cidr(network: Ipv6Addr, prefix_len: u8) -> Result<Self, BuilderError> {
+        if prefix_len > 128 {
+            return Err(BuilderError::InvalidNameConstraints);
+        }
+        let mask_u128 = if prefix_len == 0 {
+            0
+        } else {
+            !0_u128 << (128 - prefix_len)
+        };
+        if u128::from(network) & !mask_u128 != 0 {
+            return Err(BuilderError::InvalidNameConstraints);
+        }
+        Ok(Self::IpV6 {
+            network,
+            mask: Ipv6Addr::from(mask_u128),
+        })
+    }
+}
+
+/// RFC 5280 §4.2.1.10 Name Constraints extension (CA-only, always encoded critical).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct NameConstraints {
+    /// Permitted subtrees (`[0] IMPLICIT GeneralSubtrees`).
+    pub permitted: Vec<GeneralSubtree>,
+    /// Excluded subtrees (`[1] IMPLICIT GeneralSubtrees`).
+    pub excluded: Vec<GeneralSubtree>,
+}
+
+impl NameConstraints {
+    /// Creates an empty Name Constraints container.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            permitted: Vec::new(),
+            excluded: Vec::new(),
+        }
+    }
+
+    /// Appends a permitted subtree.
+    #[must_use]
+    pub fn permit(mut self, subtree: GeneralSubtree) -> Self {
+        self.permitted.push(subtree);
+        self
+    }
+
+    /// Appends an excluded subtree.
+    #[must_use]
+    pub fn exclude(mut self, subtree: GeneralSubtree) -> Self {
+        self.excluded.push(subtree);
+        self
+    }
+
+    /// Returns whether both `permitted` and `excluded` are empty.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.permitted.is_empty() && self.excluded.is_empty()
+    }
+}
 
 /// RFC 5280 Basic Constraints and their extension criticality.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -357,6 +477,7 @@ fn reserved(oid: &[u8]) -> bool {
             | AIA_OID
             | CERTIFICATE_POLICIES_OID
             | CRL_DISTRIBUTION_POINTS_OID
+            | NAME_CONSTRAINTS_OID
     )
 }
 
@@ -394,6 +515,67 @@ fn write_sequence_extension(
     f: impl FnOnce(&mut Vec<u8>),
 ) {
     write_extension_with(out, oid, critical, |out| write_sequence(out, f));
+}
+
+#[cfg(feature = "pki")]
+pub(super) fn write_name_constraints(
+    out: &mut Vec<u8>,
+    nc: &NameConstraints,
+) -> Result<(), BuilderError> {
+    if nc.is_empty() {
+        return Err(BuilderError::InvalidNameConstraints);
+    }
+    if nc.permitted.len() + nc.excluded.len() > MAX_NAME_CONSTRAINTS {
+        return Err(BuilderError::LimitExceeded);
+    }
+    let encode_subtrees = |subtrees: &[GeneralSubtree]| -> Result<Vec<u8>, BuilderError> {
+        let mut buf = Vec::new();
+        for subtree in subtrees {
+            write_sequence(&mut buf, |out| match subtree {
+                GeneralSubtree::Dns(s) => write_tlv(out, 0x82, s.as_bytes()),
+                GeneralSubtree::Email(s) => write_tlv(out, 0x81, s.as_bytes()),
+                GeneralSubtree::Uri(s) => write_tlv(out, 0x86, s.as_bytes()),
+                GeneralSubtree::IpV4 { network, mask } => {
+                    let mut octets = [0_u8; 8];
+                    octets[..4].copy_from_slice(&network.octets());
+                    octets[4..].copy_from_slice(&mask.octets());
+                    write_tlv(out, 0x87, &octets);
+                }
+                GeneralSubtree::IpV6 { network, mask } => {
+                    let mut octets = [0_u8; 32];
+                    octets[..16].copy_from_slice(&network.octets());
+                    octets[16..].copy_from_slice(&mask.octets());
+                    write_tlv(out, 0x87, &octets);
+                }
+            });
+        }
+        Ok(buf)
+    };
+    for subtree in nc.permitted.iter().chain(&nc.excluded) {
+        match subtree {
+            GeneralSubtree::Dns(s) | GeneralSubtree::Email(s) | GeneralSubtree::Uri(s) => {
+                if s.is_empty() || !s.is_ascii() || s.bytes().any(|b| b.is_ascii_control()) {
+                    return Err(BuilderError::InvalidNameConstraints);
+                }
+            }
+            GeneralSubtree::IpV4 { .. } | GeneralSubtree::IpV6 { .. } => {}
+        }
+    }
+    let permitted_der = (!nc.permitted.is_empty())
+        .then(|| encode_subtrees(&nc.permitted))
+        .transpose()?;
+    let excluded_der = (!nc.excluded.is_empty())
+        .then(|| encode_subtrees(&nc.excluded))
+        .transpose()?;
+    write_sequence_extension(out, NAME_CONSTRAINTS_OID, true, |out| {
+        if let Some(der) = &permitted_der {
+            write_tlv(out, 0xa0, der);
+        }
+        if let Some(der) = &excluded_der {
+            write_tlv(out, 0xa1, der);
+        }
+    });
+    Ok(())
 }
 
 #[cfg(feature = "pki")]

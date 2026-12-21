@@ -30,6 +30,12 @@ mod inspection_oids {
     pub(crate) const AIA_OID: &[u8] = b"\x2b\x06\x01\x05\x05\x07\x01\x01";
     pub(crate) const CRL_DISTRIBUTION_POINTS_OID: &[u8] = b"\x55\x1d\x1f";
     pub(crate) const CERTIFICATE_POLICIES_OID: &[u8] = b"\x55\x1d\x20";
+    #[cfg(feature = "pki")]
+    pub(crate) const NAME_CONSTRAINTS_OID: &[u8] = b"\x55\x1d\x1e";
+    #[cfg(feature = "pki")]
+    pub(crate) const CRL_NUMBER_OID: &[u8] = b"\x55\x1d\x14";
+    #[cfg(feature = "pki")]
+    pub(crate) const CRL_REASON_OID: &[u8] = b"\x55\x1d\x15";
     pub(crate) const EXTENSION_REQUEST_OID: &[u8] = b"\x2a\x86\x48\x86\xf7\x0d\x01\x09\x0e";
 }
 #[cfg(feature = "inspect")]

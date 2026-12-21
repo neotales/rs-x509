@@ -125,12 +125,12 @@ mod ssh_wire;
 #[cfg(feature = "inspect")]
 pub use builder::{
     AccessDescription, BasicConstraints, BuilderError, Certificate, CertificateChain,
-    CertificateRequest, DistinguishedName, ExtendedKeyUsage, KeyAlgorithm, KeyUsage,
-    ParsedExtension, PublicKey, SerialNumber, SignatureScheme, SubjectAltName, Validity,
-    VerifiedCertificateRequest,
+    CertificateRequest, Crl, CrlReason, DistinguishedName, ExtendedKeyUsage, GeneralSubtree,
+    KeyAlgorithm, KeyUsage, NameConstraints, ParsedExtension, PublicKey, RevokedCertificate,
+    SerialNumber, SignatureScheme, SubjectAltName, Validity, VerifiedCertificateRequest,
 };
 #[cfg(feature = "pki")]
-pub use builder::{CertificateBuilder, Issuer, PrivateKey, RequestBuilder};
+pub use builder::{CertificateBuilder, CrlBuilder, Issuer, PrivateKey, RequestBuilder};
 #[cfg(all(feature = "openssh-cert", feature = "inspect"))]
 pub use openssh_cert::OpenSshCertError;
 #[cfg(feature = "pkcs12")]

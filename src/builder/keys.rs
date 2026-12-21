@@ -376,9 +376,141 @@ impl PrivateKey {
         Self::from_pkcs8_der(&pem::decode_der_zeroizing(pem, "PRIVATE KEY")?)
     }
 
+    /// Imports an unencrypted PKCS#1 (`RSAPrivateKey`) DER key.
+    ///
+    /// Applies the same RSA size (`2048..=16384` bits) and component checks as
+    /// [`Self::from_pkcs8_der`].
+    ///
+    /// # Errors
+    /// Rejects malformed, inconsistent, or out-of-policy RSA keys.
+    pub fn from_pkcs1_der(der: &[u8]) -> Result<Self, BuilderError> {
+        Self::from_material(PrivateMaterial::Rsa(import_rsa(der)?))
+    }
+
+    /// Imports an unencrypted `RSA PRIVATE KEY` PEM block (PKCS#1).
+    ///
+    /// # Errors
+    /// Rejects invalid framing or any key rejected by [`Self::from_pkcs1_der`].
+    #[cfg(feature = "pem")]
+    pub fn from_pkcs1_pem(pem: &str) -> Result<Self, BuilderError> {
+        Self::from_pkcs1_der(&pem::decode_der_zeroizing(pem, "RSA PRIVATE KEY")?)
+    }
+
+    /// Imports an unencrypted SEC1 (`ECPrivateKey`, RFC 5915) DER key with an
+    /// explicit `[0]` named-curve OID (P-256, P-384, or P-521).
+    ///
+    /// # Errors
+    /// Rejects malformed SEC1 keys, missing or unsupported curve OIDs, or
+    /// mismatched embedded public keys.
+    pub fn from_sec1_der(der: &[u8]) -> Result<Self, BuilderError> {
+        let invalid = |_| BuilderError::InvalidKey;
+        let mut fields = wire::document(der).map_err(invalid)?.content;
+        let version = wire::take(&mut fields, 0, 2, false).map_err(invalid)?;
+        if version.content != [1] {
+            return Err(BuilderError::InvalidKey);
+        }
+        let _private = wire::take(&mut fields, 0, 4, false).map_err(invalid)?;
+        if fields.first() != Some(&0xa0) {
+            return Err(BuilderError::UnsupportedAlgorithm);
+        }
+        let params = wire::take(&mut fields, 2, 0, true).map_err(invalid)?;
+        let mut params_inner = params.content;
+        let curve = wire::take(&mut params_inner, 0, 6, false).map_err(invalid)?;
+        wire::finish(params_inner).map_err(invalid)?;
+        let (material, inner_public) = import_ec(curve.content, der)?;
+        let key = Self::from_material(material)?;
+        if let Some(encoded) = inner_public
+            && !key.public.matches_payload(encoded)?
+        {
+            return Err(BuilderError::InvalidKey);
+        }
+        Ok(key)
+    }
+
+    /// Imports an unencrypted `EC PRIVATE KEY` PEM block (SEC1 / RFC 5915).
+    ///
+    /// # Errors
+    /// Rejects invalid framing or any key rejected by [`Self::from_sec1_der`].
+    #[cfg(feature = "pem")]
+    pub fn from_sec1_pem(pem: &str) -> Result<Self, BuilderError> {
+        Self::from_sec1_der(&pem::decode_der_zeroizing(pem, "EC PRIVATE KEY")?)
+    }
+
+    /// Exports this key as password-protected RFC 5958 `EncryptedPrivateKeyInfo` DER
+    /// using PBES2 (`PBKDF2-HMAC-SHA256` with 100,000 iterations + `AES-256-CBC`).
+    ///
+    /// # Errors
+    /// Rejects an empty or oversized passphrase, entropy failures, or encoding errors.
+    #[cfg(feature = "pkcs12")]
+    pub fn to_encrypted_pkcs8_der(
+        &self,
+        passphrase: &str,
+    ) -> Result<Zeroizing<Vec<u8>>, BuilderError> {
+        let pkcs8 = self.to_pkcs8_der()?;
+        crate::pkcs12::encode_encrypted_pkcs8(pkcs8, passphrase, 100_000)
+            .map_err(|_| BuilderError::Encoding)
+    }
+
+    /// Exports this key as a password-protected `ENCRYPTED PRIVATE KEY` PEM block.
+    ///
+    /// # Errors
+    /// Returns the same errors as [`Self::to_encrypted_pkcs8_der`] or PEM errors.
+    #[cfg(all(feature = "pkcs12", feature = "pem"))]
+    pub fn to_encrypted_pkcs8_pem(
+        &self,
+        passphrase: &str,
+    ) -> Result<Zeroizing<String>, BuilderError> {
+        let der = self.to_encrypted_pkcs8_der(passphrase)?;
+        Ok(pem::encode_zeroizing("ENCRYPTED PRIVATE KEY", &der)?)
+    }
+
+    /// Imports a password-protected RFC 5958 `EncryptedPrivateKeyInfo` DER key
+    /// encrypted with PBES2 (`PBKDF2-HMAC-SHA256` + `AES-256-CBC`).
+    ///
+    /// Enforces [`crate::Pkcs12ImportPolicy::strict`] KDF salt and iteration bounds.
+    ///
+    /// # Errors
+    /// Rejects legacy encryption algorithms, out-of-policy KDF parameters, wrong
+    /// passphrases, or malformed inner PKCS#8 keys.
+    #[cfg(feature = "pkcs12")]
+    pub fn from_encrypted_pkcs8_der(der: &[u8], passphrase: &str) -> Result<Self, BuilderError> {
+        let policy = crate::Pkcs12ImportPolicy::strict();
+        let pkcs8 = crate::pkcs12::decode_encrypted_pkcs8(der, passphrase, &policy)
+            .map_err(|_| BuilderError::InvalidKey)?;
+        Self::from_pkcs8_der(&pkcs8)
+    }
+
+    /// Imports a password-protected `ENCRYPTED PRIVATE KEY` PEM block.
+    ///
+    /// # Errors
+    /// Rejects invalid framing or any key rejected by [`Self::from_encrypted_pkcs8_der`].
+    #[cfg(all(feature = "pkcs12", feature = "pem"))]
+    pub fn from_encrypted_pkcs8_pem(pem: &str, passphrase: &str) -> Result<Self, BuilderError> {
+        let der = pem::decode_der_zeroizing(pem, "ENCRYPTED PRIVATE KEY")?;
+        Self::from_encrypted_pkcs8_der(&der, passphrase)
+    }
+
+    /// Runs a 20-base Miller-Rabin probable-primality check on imported RSA prime
+    /// factors (error probability `< 2^-40`) in addition to CRT validation.
+    ///
+    /// Returns `Ok(())` immediately for non-RSA keys. Call this on untrusted RSA
+    /// import paths where composite factors must be rejected.
+    ///
+    /// # Errors
+    /// Returns [`BuilderError::InvalidKey`] if an RSA prime factor fails validation
+    /// or probable-primality testing.
+    pub fn verify_rsa_primality(&self) -> Result<(), BuilderError> {
+        match &self.material {
+            PrivateMaterial::Rsa(key) => rsa_components::verify_primality(key)
+                .then_some(())
+                .ok_or(BuilderError::InvalidKey),
+            _ => Ok(()),
+        }
+    }
+
     #[cfg(feature = "ssh-keypair")]
     pub(crate) fn from_rsa_pkcs1_der(der: &[u8]) -> Result<Self, BuilderError> {
-        Self::from_material(PrivateMaterial::Rsa(import_rsa(der)?))
+        Self::from_pkcs1_der(der)
     }
 
     pub(crate) fn from_material(material: PrivateMaterial) -> Result<Self, BuilderError> {

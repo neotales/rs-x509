@@ -2,7 +2,9 @@ mod read;
 mod write;
 
 pub(super) use read::decode;
+pub(crate) use read::decode_encrypted_pkcs8;
 pub(super) use write::encode;
+pub(crate) use write::encode_encrypted_pkcs8;
 
 const DATA: &[u8] = b"\x2a\x86\x48\x86\xf7\x0d\x01\x07\x01";
 const ENCRYPTED_DATA: &[u8] = b"\x2a\x86\x48\x86\xf7\x0d\x01\x07\x06";

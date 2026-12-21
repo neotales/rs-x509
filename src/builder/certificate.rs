@@ -7,7 +7,9 @@ use super::{
     name, wire,
 };
 #[cfg(feature = "pki")]
-use super::{PrivateKey, VerifiedCertificateRequest, extensions::RequestedExtensions};
+use super::{
+    NameConstraints, PrivateKey, VerifiedCertificateRequest, extensions::RequestedExtensions,
+};
 use crate::der::DerError;
 #[cfg(feature = "pki")]
 use crate::der::{
@@ -178,6 +180,18 @@ impl Certificate {
         &self.der[self.index.spki.clone()]
     }
 
+    /// Borrows the exact `TBSCertificate` DER covered by the certificate signature.
+    #[must_use]
+    pub fn tbs_der(&self) -> &[u8] {
+        &self.der[self.index.tbs.clone()]
+    }
+
+    /// Borrows the raw signature bytes from the outer `signatureValue` BIT STRING.
+    #[must_use]
+    pub fn signature_bytes(&self) -> &[u8] {
+        &self.der[self.index.signature.clone()]
+    }
+
     /// Returns Basic Constraints, if present.
     #[must_use]
     pub fn basic_constraints(&self) -> Option<BasicConstraints> {
@@ -207,13 +221,25 @@ impl Certificate {
     /// Returns the exact Subject Key Identifier bytes if the extension is present.
     #[must_use]
     pub fn subject_key_identifier(&self) -> Option<Vec<u8>> {
-        self.index.extensions.ski(&self.der).map(<[u8]>::to_vec)
+        self.subject_key_identifier_bytes().map(<[u8]>::to_vec)
+    }
+
+    /// Borrows the exact Subject Key Identifier bytes without allocating, if present.
+    #[must_use]
+    pub fn subject_key_identifier_bytes(&self) -> Option<&[u8]> {
+        self.index.extensions.ski(&self.der)
     }
 
     /// Returns the Authority Key Identifier's `keyIdentifier` bytes, if present.
     #[must_use]
     pub fn authority_key_identifier(&self) -> Option<Vec<u8>> {
-        self.index.extensions.aki(&self.der).map(<[u8]>::to_vec)
+        self.authority_key_identifier_bytes().map(<[u8]>::to_vec)
+    }
+
+    /// Borrows the Authority Key Identifier's `keyIdentifier` bytes without allocating, if present.
+    #[must_use]
+    pub fn authority_key_identifier_bytes(&self) -> Option<&[u8]> {
+        self.index.extensions.aki(&self.der)
     }
 
     /// Returns the URI entries in Authority Information Access.
@@ -362,6 +388,73 @@ impl CertificateChain {
         Self::new(certificates)
     }
 
+    /// Orders an arbitrary nonempty certificate bag leaf-first by matching each
+    /// certificate's issuer Name (and Authority Key Identifier, when present) to
+    /// another certificate's subject Name (and Subject Key Identifier).
+    ///
+    /// This is a structural ordering helper only — it does **not** verify
+    /// signatures, validity windows, constraints, or trust anchors. Any remaining
+    /// certificates not linked into the primary chain are appended in their
+    /// original relative order.
+    ///
+    /// # Errors
+    /// Rejects an empty bag or one exceeding chain size limits.
+    pub fn from_unordered(certificates: Vec<Certificate>) -> Result<Self, BuilderError> {
+        let chain = Self::new(certificates)?;
+        if chain.0.len() <= 1 {
+            return Ok(chain);
+        }
+        let certs = chain.0;
+        let is_issuer_of = |parent: &Certificate, child: &Certificate| -> bool {
+            if parent.subject_der() != child.issuer_der() {
+                return false;
+            }
+            match (
+                child.authority_key_identifier_bytes(),
+                parent.subject_key_identifier_bytes(),
+            ) {
+                (Some(aki), Some(ski)) => aki == ski,
+                _ => true,
+            }
+        };
+
+        // Pick the leaf: a certificate that does not act as an issuer for any other
+        // distinct certificate in the bag (preferring non-CA certificates first).
+        let is_parent = |idx: usize| -> bool {
+            certs
+                .iter()
+                .enumerate()
+                .any(|(j, other)| j != idx && is_issuer_of(&certs[idx], other))
+        };
+        let leaf_idx = (0..certs.len())
+            .find(|&i| !is_parent(i) && !certs[i].basic_constraints().is_some_and(|bc| bc.is_ca))
+            .or_else(|| (0..certs.len()).find(|&i| !is_parent(i)))
+            .unwrap_or(0);
+
+        let mut used = vec![false; certs.len()];
+        let mut order = Vec::with_capacity(certs.len());
+        let mut current = leaf_idx;
+        used[current] = true;
+        order.push(current);
+
+        while let Some(next) =
+            (0..certs.len()).find(|&i| !used[i] && is_issuer_of(&certs[i], &certs[current]))
+        {
+            used[next] = true;
+            order.push(next);
+            current = next;
+        }
+        for (i, &taken) in used.iter().enumerate() {
+            if !taken {
+                order.push(i);
+            }
+        }
+
+        let mut slots: Vec<Option<Certificate>> = certs.into_iter().map(Some).collect();
+        let ordered = order.into_iter().filter_map(|i| slots[i].take()).collect();
+        Self::new(ordered)
+    }
+
     #[cfg(feature = "pem")]
     /// Encodes the ordered certificates as consecutively framed PEM blocks.
     ///
@@ -502,6 +595,14 @@ impl Issuer {
         self.path_len
     }
 
+    pub(super) const fn key(&self) -> &PrivateKey {
+        &self.key
+    }
+
+    pub(super) fn ski(&self) -> &[u8] {
+        &self.ski
+    }
+
     /// Issues an approved certificate for a public key using the current UTC clock.
     ///
     /// # Errors
@@ -545,6 +646,66 @@ impl Issuer {
             {
                 return Err(BuilderError::PathLenExceeded);
             }
+        }
+        builder.build(
+            subject_public_key,
+            &self.key,
+            Some((self.certificate.subject_der(), &self.ski)),
+        )
+    }
+
+    /// Issues a self-issued CA rollover certificate (`subject == issuer`) using
+    /// the current UTC clock, preserving `pathLenConstraint` per RFC 5280 §6.1.4.
+    ///
+    /// # Errors
+    /// Rejects non-CA profiles, profiles whose subject Name differs from this
+    /// issuer's subject Name, out-of-window issuers, or path-length budgets
+    /// wider than this issuer's own `pathLenConstraint`.
+    pub fn issue_rollover_ca(
+        &self,
+        builder: &CertificateBuilder,
+        subject_public_key: &PublicKey,
+    ) -> Result<Certificate, BuilderError> {
+        self.issue_rollover_ca_at(builder, subject_public_key, OffsetDateTime::now_utc())
+    }
+
+    /// Issues a self-issued CA rollover certificate (`subject == issuer`) with
+    /// an explicit issuance clock, preserving `pathLenConstraint` per RFC 5280 §6.1.4.
+    ///
+    /// # Errors
+    /// Rejects non-CA profiles, profiles whose subject Name differs from this
+    /// issuer's subject Name, out-of-window issuers, validity exceeding the
+    /// issuer's interval, or path-length budgets wider than this issuer's own
+    /// `pathLenConstraint`.
+    pub fn issue_rollover_ca_at(
+        &self,
+        builder: &CertificateBuilder,
+        subject_public_key: &PublicKey,
+        now: OffsetDateTime,
+    ) -> Result<Certificate, BuilderError> {
+        if !builder.constraints.is_ca {
+            return Err(BuilderError::InvalidBasicConstraints);
+        }
+        let child_subject = builder.subject.encode()?;
+        if child_subject.as_slice() != self.certificate.subject_der() {
+            return Err(BuilderError::InvalidDistinguishedName);
+        }
+        let issuer_validity = self.certificate.validity();
+        if !issuer_validity.contains(now) {
+            return Err(BuilderError::IssuerExpired);
+        }
+        if !issuer_validity.contains(builder.validity.not_before())
+            || !issuer_validity.contains(builder.validity.not_after())
+        {
+            return Err(BuilderError::ValidityExceedsIssuer);
+        }
+        if let Some(parent) = self.path_len
+            && builder
+                .constraints
+                .path_len
+                .is_none_or(|child| child > parent)
+        {
+            return Err(BuilderError::PathLenExceeded);
         }
         builder.build(
             subject_public_key,
@@ -604,6 +765,7 @@ pub struct CertificateBuilder {
     aia: Vec<AccessDescription>,
     crl: Vec<String>,
     policies: Vec<String>,
+    name_constraints: Option<NameConstraints>,
     scheme: Option<SignatureScheme>,
     required_san: RequiredSan,
 }
@@ -627,6 +789,7 @@ impl CertificateBuilder {
             aia: Vec::new(),
             crl: Vec::new(),
             policies: Vec::new(),
+            name_constraints: None,
             required_san: RequiredSan::None,
         }
     }
@@ -843,6 +1006,13 @@ impl CertificateBuilder {
         Ok(self)
     }
 
+    /// Attaches RFC 5280 §4.2.1.10 Name Constraints (CA-only, encoded critical).
+    #[must_use]
+    pub fn name_constraints(mut self, constraints: NameConstraints) -> Self {
+        self.name_constraints = Some(constraints);
+        self
+    }
+
     /// Selects the issuer's signature scheme instead of its key's default.
     #[must_use]
     pub fn signature_scheme(mut self, scheme: SignatureScheme) -> Self {
@@ -882,6 +1052,9 @@ impl CertificateBuilder {
         extensions::write_aia(&mut extensions, &self.aia)?;
         extensions::write_policies(&mut extensions, &self.policies)?;
         extensions::write_crl_points(&mut extensions, &self.crl)?;
+        if let Some(nc) = &self.name_constraints {
+            extensions::write_name_constraints(&mut extensions, nc)?;
+        }
         self.extensions.write_extra(&mut extensions);
 
         let mut validity = Vec::with_capacity(34);
@@ -949,6 +1122,9 @@ impl CertificateBuilder {
     ) -> Result<(), BuilderError> {
         let bc = self.constraints;
         let usage = self.extensions.usage;
+        if self.name_constraints.is_some() && !bc.is_ca {
+            return Err(BuilderError::InvalidNameConstraints);
+        }
         if bc.is_ca && !bc.critical {
             return Err(BuilderError::InvalidBasicConstraints);
         }

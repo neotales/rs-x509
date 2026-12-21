@@ -5,6 +5,42 @@ All notable changes to `neotales-x509` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **X.509 v2 CRLs (`Crl`, `CrlBuilder`, `RevokedCertificate`, `CrlReason`, `Issuer::issue_crl`):**
+  direct v2 CRL generation and inspection with `KeyUsage::CRL_SIGN` enforcement,
+  AKI and optional `cRLNumber` extensions, and DER/PEM export.
+- **Name Constraints (`NameConstraints`, `GeneralSubtree`):** CA-only critical
+  RFC 5280 §4.2.1.10 Name Constraints extension generation with DNS, email, URI,
+  and canonical IPv4/IPv6 CIDR helpers.
+- **Self-issued CA rollover:** `Issuer::issue_rollover_ca` and
+  `Issuer::issue_rollover_ca_at` preserve `pathLenConstraint` for self-issued CA
+  rollover certificates (`subject == issuer`) per RFC 5280 §6.1.4 without
+  altering `Issuer::issue_at`.
+- **Key formats & hardening:**
+  - Encrypted PKCS#8 (`ENCRYPTED PRIVATE KEY`) export and import via PBES2
+    (`PBKDF2-HMAC-SHA256` + `AES-256-CBC`) under `pkcs12`.
+  - General PKI import adapters for PKCS#1 (`PrivateKey::from_pkcs1_der` /
+    `from_pkcs1_pem`) and SEC1 (`PrivateKey::from_sec1_der` / `from_sec1_pem`).
+  - Optional 20-base Miller-Rabin RSA probable-primality check
+    (`PrivateKey::verify_rsa_primality`).
+- **OpenSSH `0.2.0` ergonomics & single-pass verification:**
+  - `ssh_cert::verify_parsed_certificate` and `verify_parsed_certificate_with_policy`
+    to avoid double-parsing certificates after `known_hosts`/principal lookups.
+  - Read-only `VerificationPolicy` getters (`ca_key_blob`, `certificate_type`,
+    `principal`, `now`, `client_ip_addr`, `allows_force_command`,
+    `allows_legacy_1024_rsa`).
+  - Typed `OpenSshCertRequest` builders (`user`, `host`, `with_nonce`,
+    `force_command`, `source_address`, `add_extension`, `permit_*`).
+- **Performance, memory, and usability:**
+  - Opt-in `simd` Cargo feature (`ed25519-dalek?/fast`).
+  - Streaming PEM decode fast path removing intermediate whitespace-stripped heap
+    allocations.
+  - Zero-copy `Certificate` views (`tbs_der`, `signature_bytes`,
+    `subject_key_identifier_bytes`, `authority_key_identifier_bytes`) and
+    `CertificateChain::from_unordered`.
+
 ## [0.1.0] - 2026-12-12
 
 ### Added

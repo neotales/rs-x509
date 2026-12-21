@@ -315,6 +315,29 @@ fn write_pbes2(out: &mut Vec<u8>, salt: &[u8], iterations: u32, iv: &[u8]) {
     });
 }
 
+pub(crate) fn encode_encrypted_pkcs8(
+    pkcs8_der: Zeroizing<Vec<u8>>,
+    passphrase: &str,
+    iterations: u32,
+) -> Result<Zeroizing<Vec<u8>>, Pkcs12Error> {
+    if passphrase.is_empty() || passphrase.len() > crate::pkcs12::MAX_PASSWORD_BYTES {
+        return Err(Pkcs12Error::InvalidPassword);
+    }
+    if !(crate::pkcs12::MIN_ITERATIONS..=crate::pkcs12::MAX_ITERATIONS).contains(&iterations) {
+        return Err(Pkcs12Error::IterationLimit);
+    }
+    let encrypted = Encrypted::seal(pkcs8_der, passphrase, iterations)?;
+    let mut out = Zeroizing::new(Vec::new());
+    write_sequence(&mut out, |out| {
+        encrypted.write_algorithm(out);
+        write_octet_string(out, &encrypted.ciphertext);
+    });
+    if out.len() > MAX_PFX_BYTES {
+        return Err(Pkcs12Error::LimitExceeded);
+    }
+    Ok(out)
+}
+
 fn integer(out: &mut Vec<u8>, n: u32) {
     write_integer_unsigned(out, &n.to_be_bytes());
 }

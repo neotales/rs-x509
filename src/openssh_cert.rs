@@ -120,6 +120,125 @@ pub struct OpenSshCertRequest {
     pub extensions: Vec<(String, Vec<u8>)>,
 }
 
+impl OpenSshCertRequest {
+    /// Creates a user certificate request with no critical options or extensions.
+    #[must_use]
+    pub fn user(
+        serial: u64,
+        key_id: impl Into<String>,
+        principals: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        Self::new(OpenSshCertificateKind::User, serial, key_id, principals)
+    }
+
+    /// Creates a host certificate request with no critical options or extensions.
+    #[must_use]
+    pub fn host(
+        serial: u64,
+        key_id: impl Into<String>,
+        principals: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        Self::new(OpenSshCertificateKind::Host, serial, key_id, principals)
+    }
+
+    fn new(
+        kind: OpenSshCertificateKind,
+        serial: u64,
+        key_id: impl Into<String>,
+        principals: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        Self {
+            kind,
+            serial,
+            key_id: key_id.into(),
+            principals: principals.into_iter().map(Into::into).collect(),
+            nonce: None,
+            critical_options: Vec::new(),
+            extensions: Vec::new(),
+        }
+    }
+
+    /// Sets an explicit 16–1024 byte nonce instead of sampling a random 32-byte nonce.
+    #[must_use]
+    pub fn with_nonce(mut self, nonce: impl Into<Vec<u8>>) -> Self {
+        self.nonce = Some(nonce.into());
+        self
+    }
+
+    /// Sets or replaces the user-only `force-command` critical option, encoding
+    /// `command` as the required inner SSH string and keeping options lexically sorted.
+    #[must_use]
+    pub fn force_command(mut self, command: &str) -> Self {
+        let mut encoded = Vec::with_capacity(4 + command.len());
+        let _ = write_string(&mut encoded, command.as_bytes());
+        upsert_sorted(
+            &mut self.critical_options,
+            ssh_cert::CRITICAL_OPTION_FORCE_COMMAND.to_owned(),
+            encoded,
+        );
+        self
+    }
+
+    /// Sets or replaces the user-only `source-address` critical option
+    /// (comma-separated addresses or canonical CIDRs), encoding it as the
+    /// required inner SSH string and keeping options lexically sorted.
+    #[must_use]
+    pub fn source_address(mut self, addresses: &str) -> Self {
+        let mut encoded = Vec::with_capacity(4 + addresses.len());
+        let _ = write_string(&mut encoded, addresses.as_bytes());
+        upsert_sorted(
+            &mut self.critical_options,
+            ssh_cert::CRITICAL_OPTION_SOURCE_ADDRESS.to_owned(),
+            encoded,
+        );
+        self
+    }
+
+    /// Sets or replaces a non-critical extension while keeping extensions lexically sorted.
+    #[must_use]
+    pub fn add_extension(mut self, name: impl Into<String>, value: Vec<u8>) -> Self {
+        upsert_sorted(&mut self.extensions, name.into(), value);
+        self
+    }
+
+    /// Adds the standard `permit-pty` user certificate extension.
+    #[must_use]
+    pub fn permit_pty(self) -> Self {
+        self.add_extension("permit-pty", Vec::new())
+    }
+
+    /// Adds the standard `permit-X11-forwarding` user certificate extension.
+    #[must_use]
+    pub fn permit_x11_forwarding(self) -> Self {
+        self.add_extension("permit-X11-forwarding", Vec::new())
+    }
+
+    /// Adds the standard `permit-agent-forwarding` user certificate extension.
+    #[must_use]
+    pub fn permit_agent_forwarding(self) -> Self {
+        self.add_extension("permit-agent-forwarding", Vec::new())
+    }
+
+    /// Adds the standard `permit-port-forwarding` user certificate extension.
+    #[must_use]
+    pub fn permit_port_forwarding(self) -> Self {
+        self.add_extension("permit-port-forwarding", Vec::new())
+    }
+
+    /// Adds the standard `permit-user-rc` user certificate extension.
+    #[must_use]
+    pub fn permit_user_rc(self) -> Self {
+        self.add_extension("permit-user-rc", Vec::new())
+    }
+}
+
+fn upsert_sorted(list: &mut Vec<(String, Vec<u8>)>, name: String, value: Vec<u8>) {
+    match list.binary_search_by(|(existing, _)| existing.as_str().cmp(name.as_str())) {
+        Ok(index) => list[index].1 = value,
+        Err(index) => list.insert(index, (name, value)),
+    }
+}
+
 /// Public identity and restrictions recovered from an OpenSSH certificate.
 ///
 /// This is not an X.509 certificate or a proof of trust. At authentication

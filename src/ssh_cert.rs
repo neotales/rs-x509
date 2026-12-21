@@ -485,6 +485,8 @@ pub struct Certificate {
     source_address: Option<Vec<u8>>,
     force_command: Option<Vec<u8>>,
     signature_key: Vec<u8>,
+    signed_body: Vec<u8>,
+    signature_blob: Vec<u8>,
 }
 
 impl Certificate {
@@ -621,7 +623,7 @@ impl fmt::Debug for Certificate {
             .field("source_address_present", &self.source_address.is_some())
             .field("force_command_present", &self.force_command.is_some())
             .field("signature_key", &"[redacted]")
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -797,12 +799,58 @@ impl<'a> VerificationPolicy<'a> {
     /// Compatibility setter: only `force-command` in `names` has an effect.
     ///
     /// Use [`Self::allow_force_command_for_caller_enforcement`] instead.
-    /// `source-address` always requires [`Self::client_ip`].
+    /// Unknown critical options are always rejected, `source-address` always
+    /// requires [`Self::client_ip`], and `force-command` / `source-address` on
+    /// [`CertificateType::Host`] certificates are rejected with
+    /// [`CertificateError::InvalidCriticalOption`] regardless of
+    /// `allowed_critical_options`.
     #[must_use]
     pub fn allowed_critical_options(self, names: &[&str]) -> Self {
         self.allow_force_command_for_caller_enforcement(
             names.contains(&CRITICAL_OPTION_FORCE_COMMAND),
         )
+    }
+
+    /// Returns the pinned CA public-key blob (or raw 32-byte Ed25519 key).
+    #[must_use]
+    pub const fn ca_key_blob(&self) -> &'a [u8] {
+        self.expected_ca_key_blob
+    }
+
+    /// Returns the expected certificate role (user or host).
+    #[must_use]
+    pub const fn certificate_type(&self) -> CertificateType {
+        self.expected_type
+    }
+
+    /// Returns the expected principal name.
+    #[must_use]
+    pub const fn principal(&self) -> &'a str {
+        self.expected_principal
+    }
+
+    /// Returns the Unix timestamp in seconds used for validity checks.
+    #[must_use]
+    pub const fn now(&self) -> u64 {
+        self.now
+    }
+
+    /// Returns the trusted peer IP configured for `source-address` checks, if any.
+    #[must_use]
+    pub const fn client_ip_addr(&self) -> Option<IpAddr> {
+        self.client_ip
+    }
+
+    /// Returns whether `force-command` is allowed for caller enforcement.
+    #[must_use]
+    pub const fn allows_force_command(&self) -> bool {
+        self.allow_force_command
+    }
+
+    /// Returns whether legacy 1024-bit RSA keys are permitted.
+    #[must_use]
+    pub const fn allows_legacy_1024_rsa(&self) -> bool {
+        self.allow_legacy_1024_rsa
     }
 
     /// Allows `force-command` on user certificates for enforcement by the caller.
@@ -835,6 +883,54 @@ impl<'a> VerificationPolicy<'a> {
     }
 }
 
+/// Verifies a previously parsed [`Certificate`] without re-parsing the wire blob.
+///
+/// Equivalent to [`verify_certificate`], but avoids parsing the certificate twice
+/// when callers inspect [`Certificate::subject_public_key_blob`] or
+/// [`Certificate::signature_key_blob`] against `known_hosts` or a principal map
+/// before verification.
+///
+/// # Errors
+/// Returns [`CertificateError`] for an invalid CA key, an invalid signature,
+/// weak RSA keys, or a policy mismatch.
+pub fn verify_parsed_certificate(
+    certificate: &Certificate,
+    expected_type: CertificateType,
+    expected_principal: &str,
+    now: u64,
+    allowed_critical_options: &[&str],
+    ca_public_key: &[u8],
+) -> Result<VerifiedCertificate, CertificateError> {
+    verify_parsed_certificate_with_policy(
+        certificate,
+        &VerificationPolicy::new(ca_public_key, expected_type, expected_principal, now)
+            .allowed_critical_options(allowed_critical_options),
+    )
+}
+
+/// Verifies a previously parsed [`Certificate`] against `policy` without
+/// re-parsing the wire blob.
+///
+/// # Errors
+/// Rejects invalid or weak keys, mismatched CAs, invalid signatures, and
+/// certificates that do not satisfy `policy`.
+pub fn verify_parsed_certificate_with_policy(
+    certificate: &Certificate,
+    policy: &VerificationPolicy<'_>,
+) -> Result<VerifiedCertificate, CertificateError> {
+    let signature_key = decode_plain_public_key_blob(&certificate.signature_key)?;
+    verify_parsed_inner(
+        certificate,
+        &signature_key,
+        &certificate.signature_blob,
+        &certificate.signed_body,
+        policy,
+    )?;
+    Ok(VerifiedCertificate {
+        certificate: certificate.clone(),
+    })
+}
+
 /// Verifies the CA signature and applies the supplied OpenSSH certificate policy.
 ///
 /// Checks the pinned CA, exact principal, certificate role, and half-open
@@ -848,24 +944,42 @@ pub fn verify_certificate_with_policy(
     policy: &VerificationPolicy<'_>,
 ) -> Result<VerifiedCertificate, CertificateError> {
     let parsed = parse_certificate_internal(wire)?;
+    verify_parsed_inner(
+        &parsed.certificate,
+        &parsed.signature_key,
+        parsed.signature_blob,
+        &wire[..parsed.signed_len],
+        policy,
+    )?;
+    Ok(VerifiedCertificate {
+        certificate: parsed.certificate,
+    })
+}
+
+fn verify_parsed_inner(
+    certificate: &Certificate,
+    signature_key: &PublicKeyKind,
+    signature_blob: &[u8],
+    signed_body: &[u8],
+    policy: &VerificationPolicy<'_>,
+) -> Result<(), CertificateError> {
     let expected = policy.expected_ca_key_blob;
     if expected.is_empty() || expected.len() > MAX_CERTIFICATE_BYTES {
         return Err(CertificateError::InvalidCaPublicKey);
     }
-    let pinned = match &parsed.signature_key {
+    let pinned = match signature_key {
         PublicKeyKind::Ed25519(key) if expected.len() == ED25519_PUBLIC_KEY_LENGTH => {
             key.as_bytes() == expected
         }
-        _ => parsed.certificate.signature_key_blob() == expected,
+        _ => certificate.signature_key_blob() == expected,
     };
     if !pinned {
         return Err(CertificateError::SignatureKeyMismatch);
     }
 
     if !policy.allow_legacy_1024_rsa
-        && (matches!(&parsed.signature_key, PublicKeyKind::Rsa(key) if key.n().bit_width_vartime() < 2048)
-            || parsed
-                .certificate
+        && (matches!(signature_key, PublicKeyKind::Rsa(key) if key.n().bit_width_vartime() < 2048)
+            || certificate
                 .subject_public_key
                 .rsa_bits
                 .is_some_and(|bits| bits < 2048))
@@ -873,16 +987,8 @@ pub fn verify_certificate_with_policy(
         return Err(CertificateError::RsaKeyTooSmall);
     }
 
-    verify_policy(&parsed.certificate, policy)?;
-    verify_public_key_signature(
-        &parsed.signature_key,
-        parsed.signature_blob,
-        &wire[..parsed.signed_len],
-    )?;
-
-    Ok(VerifiedCertificate {
-        certificate: parsed.certificate,
-    })
+    verify_policy(certificate, policy)?;
+    verify_public_key_signature(signature_key, signature_blob, signed_body)
 }
 
 struct ParsedCertificate<'a> {
@@ -975,6 +1081,8 @@ fn parse_certificate_internal(input: &[u8]) -> Result<ParsedCertificate<'_>, Cer
             source_address: critical.source_address,
             force_command: critical.force_command,
             signature_key: signature_key_blob.to_vec(),
+            signed_body: input[..signed_len].to_vec(),
+            signature_blob: signature_blob.to_vec(),
         },
         signed_len,
         signature_blob,

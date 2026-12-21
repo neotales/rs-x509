@@ -1,6 +1,7 @@
 //! X.509 certificate issuance, inspection, and PKCS#10 proof of possession.
 
 mod certificate;
+mod crl;
 mod error;
 mod extensions;
 mod keys;
@@ -18,10 +19,13 @@ mod wire;
 pub use certificate::{Certificate, CertificateChain};
 #[cfg(feature = "pki")]
 pub use certificate::{CertificateBuilder, Issuer};
+#[cfg(feature = "pki")]
+pub use crl::CrlBuilder;
+pub use crl::{Crl, CrlReason, RevokedCertificate};
 pub use error::BuilderError;
 pub use extensions::{
-    AccessDescription, BasicConstraints, ExtendedKeyUsage, KeyUsage, ParsedExtension,
-    SubjectAltName,
+    AccessDescription, BasicConstraints, ExtendedKeyUsage, GeneralSubtree, KeyUsage,
+    NameConstraints, ParsedExtension, SubjectAltName,
 };
 #[cfg(feature = "pki")]
 pub use keys::PrivateKey;
