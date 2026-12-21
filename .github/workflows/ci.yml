@@ -34,16 +34,28 @@ jobs:
         os: [ubuntu-latest, windows-latest, macos-latest]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: ./.github/actions/setup-rust
         with:
           cache-key: ci
+          use-cache: "false"
+
+      - uses: ./.github/actions/install-mbx
+
+      - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
+        with:
+          github-token: ""
+          cache-key-suffix: ci
+          save-on-pull-request: "false"
+          save-on-workflow-dispatch: "false"
 
       - name: Format
         run: cargo fmt --all -- --check
 
       - name: Clippy
-        run: cargo clippy --all-targets --all-features -- -D warnings
+        run: mbx clippy --locked --all-targets --all-features -- -D warnings
 
       - name: Build OpenSSL 4.0.3 for ML-DSA interoperability
         if: runner.os == 'Linux'
@@ -65,40 +77,40 @@ jobs:
 
       - name: Test
         run: |
-          cargo test --locked --all-targets --all-features
-          cargo test --locked --all-targets
-          cargo test --locked --no-default-features --features pki,pem
-          cargo test --locked --no-default-features --features inspect
-          cargo test --locked --no-default-features --features pqc
+          mbx test --locked --all-targets --all-features
+          mbx test --locked --all-targets
+          mbx test --locked --no-default-features --features pki,pem
+          mbx test --locked --no-default-features --features inspect
+          mbx test --locked --no-default-features --features pqc
 
       - name: Test documentation
         run: |
-          cargo test --doc
-          cargo test --doc --all-features
+          mbx test --locked --doc
+          mbx test --locked --doc --all-features
 
       - name: Check feature combinations
         run: |
-          cargo check --no-default-features
-          cargo check --no-default-features --features pem
-          cargo check --no-default-features --features inspect
-          cargo check --no-default-features --features pqc
-          cargo check --no-default-features --features pki
-          cargo check --no-default-features --features pki,pem
-          cargo check --no-default-features --features pkcs12
-          cargo check --no-default-features --features pki,pem,pkcs12
-          cargo check
-          cargo check --no-default-features --features openssh-bcrypt
-          cargo check --no-default-features --features openssh-cert
-          cargo check --no-default-features --features ssh-mldsa
-          cargo check --no-default-features --features ssh-x509
-          cargo check --no-default-features --features ssh-keypair
-          cargo check --no-default-features --features openssh-cert,inspect
-          cargo check --no-default-features --features ssh-compat
+          mbx check --locked --no-default-features
+          mbx check --locked --no-default-features --features pem
+          mbx check --locked --no-default-features --features inspect
+          mbx check --locked --no-default-features --features pqc
+          mbx check --locked --no-default-features --features pki
+          mbx check --locked --no-default-features --features pki,pem
+          mbx check --locked --no-default-features --features pkcs12
+          mbx check --locked --no-default-features --features pki,pem,pkcs12
+          mbx check --locked
+          mbx check --locked --no-default-features --features openssh-bcrypt
+          mbx check --locked --no-default-features --features openssh-cert
+          mbx check --locked --no-default-features --features ssh-mldsa
+          mbx check --locked --no-default-features --features ssh-x509
+          mbx check --locked --no-default-features --features ssh-keypair
+          mbx check --locked --no-default-features --features openssh-cert,inspect
+          mbx check --locked --no-default-features --features ssh-compat
 
       - name: Documentation
         env:
           RUSTDOCFLAGS: "-D warnings"
-        run: cargo doc --all-features --no-deps
+        run: mbx doc --locked --all-features --no-deps
 
   msrv:
     name: msrv
@@ -106,6 +118,8 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       # Installs 1.100.0, the channel in rust-toolchain.toml and the minimum
       # supported version declared in Cargo.toml. Do not float to stable here:
@@ -113,6 +127,16 @@ jobs:
       - uses: ./.github/actions/setup-rust
         with:
           cache-key: msrv
+          use-cache: "false"
+
+      - uses: ./.github/actions/install-mbx
+
+      - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
+        with:
+          github-token: ""
+          cache-key-suffix: msrv
+          save-on-pull-request: "false"
+          save-on-workflow-dispatch: "false"
 
       - uses: ./.github/actions/setup-vjs
 
@@ -120,4 +144,4 @@ jobs:
         run: vjs .github/scripts/check-msrv.vts
 
       - name: Test on the minimum supported Rust version
-        run: cargo test --all-targets --all-features
+        run: mbx test --locked --all-targets --all-features
